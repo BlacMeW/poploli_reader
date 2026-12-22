@@ -1,3 +1,8 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
@@ -25,15 +30,33 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Book formats we can parse. Anything else is rejected before copying,
+  /// so unsupported files never linger in the staged books directory.
+  static const Set<String> _supportedExtensions = {
+    '.epub',
+    '.txt',
+    '.md',
+  };
+
   Future<Book?> addBookFile(String filePath) async {
+    final ext = p.extension(filePath).toLowerCase();
+    if (!_supportedExtensions.contains(ext)) {
+      throw BookParseException(
+        'Unsupported format "$ext". This reader supports EPUB, TXT and MD files.',
+      );
+    }
     try {
-      final parsed = await BookParser.parse(filePath);
-      final lower = filePath.toLowerCase();
+      // The app is sandboxed. file_picker returns a plain path but never
+      // grants a security-scoped read for Dart file IO, so we copy the
+      // picked file into our own container and work with that copy.
+      final stagedPath = await _stageBookFile(filePath);
+      final parsed = await BookParser.parse(stagedPath);
+      final lower = stagedPath.toLowerCase();
       final book = Book(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
         title: parsed.title,
         author: parsed.author,
-        filePath: filePath,
+        filePath: stagedPath,
         format: lower.endsWith('.epub') ? BookFormat.epub : BookFormat.txt,
         addedAt: DateTime.now(),
       );
@@ -44,6 +67,62 @@ class AppState extends ChangeNotifier {
     } on BookParseException {
       rethrow;
     }
+  }
+
+  /// Copies [filePath] into `Application Support/books` and returns the
+  /// staged path. Avoids clobbering an earlier import of the same name.
+  Future<String> _stageBookFile(String filePath) async {
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(support.path, 'books'));
+    if (!dir.existsSync()) {
+      await dir.create(recursive: true);
+    }
+    final base = p.basenameWithoutExtension(filePath);
+    final ext = p.extension(filePath);
+    var staged = p.join(dir.path, p.basename(filePath));
+    if (File(staged).existsSync()) {
+      final suffix = '_${DateTime.now().microsecondsSinceEpoch}';
+      staged = p.join(dir.path, '$base$suffix$ext');
+    }
+    await File(filePath).copy(staged);
+    return staged;
+  }
+
+  /// Ensures [path] points at a file we can actually open.
+  ///
+  /// Books imported before the staging fix store paths outside the app
+  /// container, which macOS denies at open time (Operation not permitted).
+  /// If such a path is missing *from our view* but the user still has the
+  /// original on disk, we copy it into the container now. If a staged
+  /// copy with the same name exists, it is preferred. Returns the path to
+  /// use for parsing.
+  Future<String> _resolveBookPath(String path) async {
+    final support = await getApplicationSupportDirectory();
+    final booksDir = p.join(support.path, 'books');
+    final basename = p.basename(path);
+
+    // Already inside the container: nothing to do. Use plain absolute
+    // paths (canonicalize throws on nonexistent files).
+    final absPath = p.absolute(path);
+    if (p.equals(absPath, booksDir) || p.isWithin(booksDir, absPath)) {
+      return path;
+    }
+
+    // A staged copy with the same name exists -> prefer it.
+    final candidate = p.join(booksDir, basename);
+    if (File(candidate).existsSync()) return candidate;
+
+    // Legacy outside-container path we cannot read (sandbox). Try to
+    // salvage it by copying; if that fails, tell the user to re-import.
+    try {
+      await _stageBookFile(path);
+    } catch (_) {
+      throw BookParseException(
+        'The original file is no longer accessible ($basename). '
+        'Please re-import it.',
+      );
+    }
+    return candidate;
   }
 
   Future<void> deleteBook(String id) async {
@@ -83,7 +162,20 @@ class AppState extends ChangeNotifier {
     _currentBook = book;
     notifyListeners();
     try {
-      _parsedBook = await BookParser.parse(book.filePath);
+      // Books imported before the sandbox staging fix may point outside
+      // the container; resolve (and repair) the path before parsing.
+      final resolvedPath = await _resolveBookPath(book.filePath);
+      _parsedBook = await BookParser.parse(resolvedPath);
+      if (!p.equals(resolvedPath, book.filePath)) {
+        // Persist the repaired path so future opens skip the fix-up.
+        final repaired = book.copyWith(filePath: resolvedPath);
+        final idx = _books.indexWhere((b) => b.id == book.id);
+        if (idx >= 0) {
+          _books[idx] = repaired;
+          await repo.saveBooks(_books);
+        }
+        _currentBook = repaired;
+      }
       final chapters = _parsedBook!.chapters;
       // Restore the last-read chapter from the persisted progress (0..1).
       _currentChapterIndex = chapters.isEmpty
@@ -93,7 +185,7 @@ class AppState extends ChangeNotifier {
               chapters.length - 1,
             );
     } catch (e) {
-      _parseError = e.toString();
+      _parseError = e is BookParseException ? e.message : e.toString();
       _parsedBook = null;
     }
     _parsing = false;
@@ -185,8 +277,11 @@ class AppState extends ChangeNotifier {
   String _fontFamily = 'serif';
   String get fontFamily => _fontFamily;
 
-  String _readingMode = 'scroll';
-  String get readingMode => _readingMode;
+  String _readTheme = 'dark';
+  String get readTheme => _readTheme;
+
+  double _margins = 20.0;
+  double get margins => _margins;
 
   Future<void> loadReaderPrefs() async {
     _autoTranslate = await repo.loadAutoTranslate();
@@ -194,7 +289,8 @@ class AppState extends ChangeNotifier {
     _fontSize = await repo.loadFontSize();
     _lineHeight = await repo.loadLineHeight();
     _fontFamily = await repo.loadFontFamily();
-    _readingMode = await repo.loadReadingMode();
+    _readTheme = await repo.loadReadTheme();
+    _margins = await repo.loadMargins();
     notifyListeners();
   }
 
@@ -228,9 +324,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setReadingMode(String v) async {
-    _readingMode = v;
-    await repo.saveReadingMode(v);
+  Future<void> setReadTheme(String v) async {
+    _readTheme = v;
+    await repo.saveReadTheme(v);
+    notifyListeners();
+  }
+
+  Future<void> setMargins(double v) async {
+    _margins = v;
+    await repo.saveMargins(v);
     notifyListeners();
   }
 

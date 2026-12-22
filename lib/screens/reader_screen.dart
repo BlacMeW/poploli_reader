@@ -8,6 +8,51 @@ import '../services/llm_client.dart';
 import '../state/app_state.dart';
 import 'settings_screen.dart';
 
+/// Warm sepia paper palette for the reading theme. Seed drives derived
+/// colors (primary, containers); onSurface is overridden for a softer,
+/// non-glaring reading contrast than pure black-on-cream.
+ThemeData _sepiaReaderTheme(ThemeData base) {
+  const seed = Color(0xFF8A6F4E);
+  const paper = Color(0xFFF4ECD8);
+  final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.light)
+      .copyWith(surface: paper, onSurface: const Color(0xFF5B4636));
+  return base.copyWith(
+    colorScheme: scheme,
+    scaffoldBackgroundColor: paper,
+    appBarTheme: base.appBarTheme.copyWith(backgroundColor: paper),
+  );
+}
+
+/// Light reading variant: reuse the app seed but on the light scheme and
+/// the light scaffold color defined in AppColors.
+ThemeData _lightReaderTheme(ThemeData base) {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: AppColors.seed,
+    brightness: Brightness.light,
+  );
+  return base.copyWith(
+    colorScheme: scheme,
+    scaffoldBackgroundColor: AppColors.lightScaffold,
+    appBarTheme: base.appBarTheme.copyWith(
+      backgroundColor: AppColors.lightScaffold,
+    ),
+  );
+}
+
+/// Resolve the reader-local theme for [mode]: 'light' | 'dark' | 'sepia'.
+/// 'dark' returns the ambient theme untouched, preserving the current look.
+ThemeData _readThemeOf(BuildContext context, String mode) {
+  final base = Theme.of(context);
+  switch (mode) {
+    case 'light':
+      return _lightReaderTheme(base);
+    case 'sepia':
+      return _sepiaReaderTheme(base);
+    default:
+      return base;
+  }
+}
+
 /// The reading screen: shows one chapter of the current book with
 /// tap-to-translate paragraphs, a table of contents and reader controls.
 class ReaderScreen extends StatefulWidget {
@@ -27,6 +72,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
   bool _initialLoadDone = false;
   int _lastChapterIndex = -1;
 
+  // Scroll position within the current chapter, 0..1, used for the
+  // overall reading-progress bar under the app bar.
+  double _scrollFraction = 0.0;
+
   @override
   void initState() {
     super.initState();
@@ -35,10 +84,21 @@ class _ReaderScreenState extends State<ReaderScreen> {
       state.openBook(widget.book);
     }
     _ensureChapterTranslations();
+    _scrollController.addListener(_onScroll);
     // Watch for async parsing completion and chapter changes.
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _ensureChapterTranslations(),
     );
+  }
+
+  void _onScroll() {
+    final position = _scrollController.position;
+    final max = position.maxScrollExtent;
+    final fraction = max <= 0 ? 0.0 : position.pixels / max;
+    // Throttle: rebuilding the whole chapter list on every pixel is wasteful.
+    if ((fraction - _scrollFraction).abs() > 0.005) {
+      setState(() => _scrollFraction = fraction);
+    }
   }
 
   @override
@@ -63,6 +123,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _scrollToTop() {
+    setState(() => _scrollFraction = 0.0);
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
         0,
@@ -588,13 +649,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
             ? FontFamily.serif
             : FontFamily.sans;
 
-        return Focus(
+        return Theme(
+          data: _readThemeOf(context, state.readTheme),
+          child: Focus(
           autofocus: true,
           onKeyEvent: (node, event) => _handleChapterKey(event)
               ? KeyEventResult.handled
               : KeyEventResult.ignored,
           child: Scaffold(
             appBar: AppBar(
+              bottom: PreferredSize(
+                // Overall book progress: completed chapters + this
+                // chapter's scroll fraction. Hidden at rest (chapter 0,
+                // top of book) to avoid a stray line.
+                preferredSize: const Size.fromHeight(2),
+                child: Builder(
+                  builder: (context) {
+                    final progress = (index + _scrollFraction) /
+                        parsed.chapters.length;
+                    if (progress <= 0.001) return const SizedBox(height: 2);
+                    return LinearProgressIndicator(
+                      value: progress.clamp(0.0, 1.0),
+                      minHeight: 2,
+                      backgroundColor: Colors.transparent,
+                      valueColor: AlwaysStoppedAnimation(context.colors.primary),
+                    );
+                  },
+                ),
+              ),
               title: Text(chapter.title, overflow: TextOverflow.ellipsis),
               actions: [
                 IconButton(
@@ -665,9 +747,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 ),
               ),
             ),
-            body: ListView.builder(
+            body: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: ListView.builder(
               controller: _scrollController,
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+              padding: EdgeInsets.fromLTRB(state.margins, 16, state.margins, 24),
               itemCount: chapter.paragraphs.length + 1,
               itemBuilder: (context, i) {
                 if (i == chapter.paragraphs.length) {
@@ -696,7 +782,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   onAskAi: _askAi,
                 );
               },
+                ),
+              ),
             ),
+          ),
           ),
         );
       },
@@ -973,6 +1062,18 @@ class _ReaderControlsSheet extends StatelessWidget {
               ),
               chipLabel: state.lineHeight.toStringAsFixed(1),
             ),
+            sliderRow(
+              icon: Icons.border_outer_rounded,
+              slider: Slider(
+                value: state.margins.clamp(16, 64),
+                min: 16,
+                max: 64,
+                divisions: 12,
+                label: state.margins.toStringAsFixed(0),
+                onChanged: (v) => state.setMargins(v),
+              ),
+              chipLabel: state.margins.toStringAsFixed(0),
+            ),
             const SizedBox(height: 10),
             Row(
               children: [
@@ -1009,6 +1110,49 @@ class _ReaderControlsSheet extends StatelessWidget {
                     Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),
                       child: Text('Sans'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(
+                  Icons.palette_rounded,
+                  size: 20,
+                  color: colors.onSurfaceVariant,
+                ),
+                const SizedBox(width: 12),
+                Text('Theme', style: texts.labelLarge),
+                const SizedBox(width: 20),
+                ToggleButtons(
+                  isSelected: [
+                    state.readTheme == 'light',
+                    state.readTheme == 'dark',
+                    state.readTheme == 'sepia',
+                  ],
+                  onPressed: (i) =>
+                      state.setReadTheme(['light', 'dark', 'sepia'][i]),
+                  borderRadius: BorderRadius.circular(10),
+                  fillColor: colors.primary.withValues(alpha: 0.18),
+                  selectedColor: colors.primary,
+                  constraints: const BoxConstraints(
+                    minHeight: 38,
+                    minWidth: 44,
+                  ),
+                  children: const [
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: Text('Light'),
+                    ),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: Text('Dark'),
+                    ),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: Text('Sepia'),
                     ),
                   ],
                 ),

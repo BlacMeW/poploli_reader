@@ -16,7 +16,8 @@ class SettingsRepository {
   static const _kFontSize = 'poploli.reader.fontSize';
   static const _kLineHeight = 'poploli.reader.lineHeight';
   static const _kFontFamily = 'poploli.reader.fontFamily';
-  static const _kReadingMode = 'poploli.reader.readingMode'; // 'scroll' | 'page'
+  static const _kReadTheme = 'poploli.reader.theme'; // 'light' | 'dark' | 'sepia'
+  static const _kMargins = 'poploli.reader.margins';
   static const String _cachePrefix = 'poploli.cache.';
 
   SharedPreferences? _prefs;
@@ -124,11 +125,17 @@ class SettingsRepository {
   Future<void> saveFontFamily(String value) async =>
       (await _ensure()).setString(_kFontFamily, value);
 
-  Future<String> loadReadingMode() async =>
-      (await _ensure()).getString(_kReadingMode) ?? 'scroll';
+  Future<String> loadReadTheme() async =>
+      (await _ensure()).getString(_kReadTheme) ?? 'dark';
 
-  Future<void> saveReadingMode(String value) async =>
-      (await _ensure()).setString(_kReadingMode, value);
+  Future<void> saveReadTheme(String value) async =>
+      (await _ensure()).setString(_kReadTheme, value);
+
+  Future<double> loadMargins() async =>
+      (await _ensure()).getDouble(_kMargins) ?? 20.0;
+
+  Future<void> saveMargins(double value) async =>
+      (await _ensure()).setDouble(_kMargins, value);
 
   // --------------------------------------------------------------- cache ---
 
