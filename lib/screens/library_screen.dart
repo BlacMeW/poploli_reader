@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../app.dart';
 import '../models/models.dart';
 import '../services/book_parser.dart';
 import '../state/app_state.dart';
@@ -58,6 +59,7 @@ class LibraryScreen extends StatelessWidget {
               MaterialPageRoute(builder: (_) => const SettingsScreen()),
             ),
           ),
+          const SizedBox(width: 4),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
@@ -68,7 +70,7 @@ class LibraryScreen extends StatelessWidget {
       body: !state.libraryLoaded
           ? const Center(child: CircularProgressIndicator())
           : books.isEmpty
-              ? const _EmptyLibrary()
+              ? _EmptyLibrary(onImport: () => _importBook(context, state))
               : ListView.separated(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
                   itemCount: books.length,
@@ -80,30 +82,55 @@ class LibraryScreen extends StatelessWidget {
 }
 
 class _EmptyLibrary extends StatelessWidget {
-  const _EmptyLibrary();
+  final VoidCallback onImport;
+
+  const _EmptyLibrary({required this.onImport});
 
   @override
   Widget build(BuildContext context) {
+    final colors = context.colors;
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.auto_stories_outlined,
-            size: 72,
-            color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.6),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            'Your library is empty',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Import an EPUB or TXT file to start reading\nwith AI-powered translation.',
-            textAlign: TextAlign.center,
-          ),
-        ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 40),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              decoration: BoxDecoration(
+                color: colors.primary.withValues(alpha: 0.14),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.auto_stories_rounded,
+                size: 44,
+                color: colors.primary,
+              ),
+            ),
+            const SizedBox(height: 24),
+            Text(
+              'Your library is empty',
+              style: context.texts.titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Import an EPUB or TXT file to start reading\nwith AI-powered translation.',
+              textAlign: TextAlign.center,
+              style: context.texts.bodyMedium?.copyWith(
+                color: colors.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: onImport,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Import your first book'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -117,29 +144,35 @@ class _BookTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.read<AppState>();
+    final colors = context.colors;
+    final progress = book.lastReadProgress;
+
     return Dismissible(
       key: ValueKey(book.id),
       direction: DismissDirection.endToStart,
       background: Container(
         alignment: Alignment.centerRight,
-        padding: const EdgeInsets.only(right: 20),
+        padding: const EdgeInsets.only(right: 22),
         decoration: BoxDecoration(
-          color: Colors.red.shade700,
+          color: colors.errorContainer,
           borderRadius: BorderRadius.circular(14),
         ),
-        child: const Icon(Icons.delete_outline, color: Colors.white),
+        child: Icon(Icons.delete_outline_rounded, color: colors.onErrorContainer),
       ),
       confirmDismiss: (_) => showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Remove book?'),
-          content: Text('"${book.title}" will be removed from your library.\nThe file stays on your device.'),
+          content: Text(
+            '"${book.title}" will be removed from your library.\nThe file stays on your device.',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
               child: const Text('Cancel'),
             ),
             FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: colors.error),
               onPressed: () => Navigator.of(ctx).pop(true),
               child: const Text('Remove'),
             ),
@@ -148,39 +181,75 @@ class _BookTile extends StatelessWidget {
       ),
       onDismissed: (_) => state.deleteBook(book.id),
       child: Card(
-        child: ListTile(
-          contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-          leading: CircleAvatar(
-            backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.15),
-            child: Icon(
-              book.format == BookFormat.epub ? Icons.menu_book : Icons.description_outlined,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-          ),
-          title: Text(book.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (book.author != null && book.author!.isNotEmpty)
-                Text(
-                  book.author!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              if (book.lastReadProgress > 0) ...[
-                const SizedBox(height: 6),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: book.lastReadProgress,
-                    minHeight: 4,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _openBook(context, state, book),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
+                _BookCover(book: book),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        book.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.texts.titleSmall
+                            ?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                      if (book.author != null && book.author!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          book.author!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.texts.bodySmall
+                              ?.copyWith(color: colors.onSurfaceVariant),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          _FormatBadge(format: book.format),
+                          if (progress > 0) ...[
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: progress,
+                                  minHeight: 4,
+                                  backgroundColor:
+                                      colors.onSurface.withValues(alpha: 0.08),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${(progress * 100).round()}%',
+                              style: context.texts.labelSmall?.copyWith(
+                                color: colors.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
                   ),
                 ),
+                const SizedBox(width: 8),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: colors.onSurfaceVariant.withValues(alpha: 0.6),
+                ),
               ],
-            ],
+            ),
           ),
-          onTap: () => _openBook(context, state, book),
         ),
       ),
     );
@@ -197,6 +266,66 @@ class _BookTile extends StatelessWidget {
     }
     await Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => ReaderScreen(book: book)),
+    );
+  }
+}
+
+/// Mini book cover: tinted rounded rectangle with the format's glyph.
+class _BookCover extends StatelessWidget {
+  final Book book;
+
+  const _BookCover({required this.book});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Container(
+      width: 46,
+      height: 62,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            colors.primary.withValues(alpha: 0.85),
+            colors.primary.withValues(alpha: 0.55),
+          ],
+        ),
+      ),
+      child: Icon(
+        book.format == BookFormat.epub
+            ? Icons.menu_book_rounded
+            : Icons.description_rounded,
+        color: Colors.white,
+        size: 24,
+      ),
+    );
+  }
+}
+
+class _FormatBadge extends StatelessWidget {
+  final BookFormat format;
+
+  const _FormatBadge({required this.format});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: colors.secondaryContainer.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        format == BookFormat.epub ? 'EPUB' : 'TXT',
+        style: context.texts.labelSmall?.copyWith(
+          color: colors.onSecondaryContainer,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.5,
+        ),
+      ),
     );
   }
 }

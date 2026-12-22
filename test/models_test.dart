@@ -70,7 +70,7 @@ void main() {
   });
 
   group('LlmConfig', () {
-    test('isConfigured requires baseUrl, apiKey and model', () {
+    test('isConfigured requires baseUrl and model, key is optional', () {
       const base = LlmConfig(
         baseUrl: '',
         apiKey: '',
@@ -89,11 +89,32 @@ void main() {
         isTrue,
       );
 
+      // Local providers (oMLX/Ollama) work without any API key.
+      expect(
+        const LlmConfig(
+          baseUrl: 'http://localhost:8000/v1',
+          apiKey: '',
+          model: 'llama3.1',
+          targetLanguageName: 'Vietnamese',
+        ).isConfigured,
+        isTrue,
+      );
+
+      expect(
+        const LlmConfig(
+          baseUrl: '',
+          apiKey: 'k',
+          model: 'm',
+          targetLanguageName: 'Vietnamese',
+        ).isConfigured,
+        isFalse,
+      );
+
       expect(
         const LlmConfig(
           baseUrl: 'https://x',
           apiKey: '',
-          model: 'm',
+          model: '',
           targetLanguageName: 'Vietnamese',
         ).isConfigured,
         isFalse,

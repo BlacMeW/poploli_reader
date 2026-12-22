@@ -129,8 +129,10 @@ class LlmConfig {
     required this.targetLanguageName,
   });
 
+  /// Whether the minimum settings needed to call the provider are present.
+  /// The API key is optional — local providers like oMLX/Ollama don't need one.
   bool get isConfigured =>
-      baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty && model.trim().isNotEmpty;
+      baseUrl.trim().isNotEmpty && model.trim().isNotEmpty;
 
   LlmConfig copyWith({
     String? baseUrl,

@@ -21,7 +21,7 @@ class LlmClient {
     bool includeNotes = true,
   }) async {
     if (!config.isConfigured) {
-      throw const LlmException('AI provider is not configured. Open Settings to add your API key.');
+      throw const LlmException('AI provider is not configured. Open Settings to set the Base URL and model.');
     }
     if (paragraphs.isEmpty) return const {};
 
@@ -56,6 +56,83 @@ Rules:
     return _parseTranslationResponse(content, ids);
   }
 
+  /// Verifies that the provider is reachable and the model works by asking
+  /// for a tiny completion. Returns a short human-readable summary.
+  Future<String> testConnection({required LlmConfig config}) async {
+    if (!config.isConfigured) {
+      throw const LlmException(
+          'AI provider is not configured. Open Settings to set the Base URL and model.');
+    }
+    final content = await _chat(
+      config: config,
+      messages: [
+        {
+          'role': 'user',
+          'content': 'Reply with the single word: ready',
+        },
+      ],
+    );
+    return content.trim();
+  }
+
+  /// Lists the model ids available at the provider via the standard
+  /// `GET /models` endpoint. Only the Base URL is required — unlike the
+  /// chat endpoints, the model id itself may be empty (local providers
+  /// like oMLX discover their models through this call).
+  Future<List<String>> listModels({required LlmConfig config}) async {
+    final base = config.baseUrl.trim();
+    if (base.isEmpty) {
+      throw const LlmException(
+        'Set the Base URL first (e.g. http://localhost:8000/v1 for oMLX).',
+      );
+    }
+    final normalized = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+    final url = '$normalized/models';
+
+    final key = config.apiKey.trim();
+    final headers = <String, String>{
+      'Accept': 'application/json',
+      if (key.isNotEmpty) 'Authorization': 'Bearer $key',
+    };
+
+    http.Response response;
+    try {
+      response = await _http.get(Uri.parse(url), headers: headers)
+          .timeout(const Duration(seconds: 30));
+    } catch (e) {
+      throw LlmException(
+        'Network error contacting AI provider: $e\n'
+        'Is the local server running? Try `omlx serve` and make sure the Base URL ends with /v1.',
+      );
+    }
+
+    if (response.statusCode != 200) {
+      throw LlmException(
+        'AI provider returned ${response.statusCode}: ${_shortError(response.body)}',
+      );
+    }
+
+    try {
+      final json = jsonDecode(response.body) as Map<String, dynamic>;
+      final data = json['data'] as List<dynamic>?;
+      if (data == null) {
+        throw const LlmException('AI provider response had no "data" field.');
+      }
+      final ids = data
+          .map((item) => item is Map<String, dynamic> ? item['id']?.toString() : null)
+          .whereType<String>()
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort();
+      return ids;
+    } on LlmException {
+      rethrow;
+    } catch (e) {
+      throw LlmException('Failed to parse model list: $e');
+    }
+  }
+
   /// Ask a free-form question about a passage (interactive explanation).
   Future<String> askAboutPassage({
     required LlmConfig config,
@@ -63,7 +140,7 @@ Rules:
     required String question,
   }) async {
     if (!config.isConfigured) {
-      throw const LlmException('AI provider is not configured. Open Settings to add your API key.');
+      throw const LlmException('AI provider is not configured. Open Settings to set the Base URL and model.');
     }
     final content = await _chat(
       config: config,
@@ -90,14 +167,19 @@ Rules:
     final normalized = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
     final url = '$normalized/chat/completions';
 
+    final key = config.apiKey.trim();
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      // The API key is optional; omit the header entirely for local
+      // providers (oMLX/Ollama) so no malformed "Bearer " auth is sent.
+      if (key.isNotEmpty) 'Authorization': 'Bearer $key',
+    };
+
     http.Response response;
     try {
       response = await _http.post(
         Uri.parse(url),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${config.apiKey.trim()}',
-        },
+        headers: headers,
         body: jsonEncode({
           'model': config.model.trim(),
           'messages': messages,
@@ -108,6 +190,13 @@ Rules:
       throw LlmException('Network error contacting AI provider: $e');
     }
 
+    if (response.statusCode == 409) {
+      throw LlmException(
+        'The server could not load this model (HTTP 409). The model files are '
+        'likely incompatible with the installed oMLX version. Pick a different '
+        'model in Settings or update oMLX.',
+      );
+    }
     if (response.statusCode != 200) {
       throw LlmException(
         'AI provider returned ${response.statusCode}: ${_shortError(response.body)}',

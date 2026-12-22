@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../app.dart';
 import '../models/models.dart';
 import '../services/llm_client.dart';
 import '../state/app_state.dart';
@@ -169,59 +170,134 @@ class _ReaderScreenState extends State<ReaderScreen> {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Ask AI about this passage'),
-          content: SizedBox(
-            width: 480,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+        builder: (dialogContext, setDialogState) {
+          final colors = dialogContext.colors;
+          final texts = dialogContext.texts;
+          return AlertDialog(
+            title: Row(
               children: [
-                Text(
-                  passage,
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontStyle: FontStyle.italic),
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: colors.primary.withValues(alpha: 0.15),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 18,
+                    color: colors.primary,
+                  ),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: controller,
-                  enabled: !asking,
-                  decoration: const InputDecoration(
-                    hintText: 'e.g. Explain this metaphor',
-                    border: OutlineInputBorder(),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Ask AI about this passage',
+                    style: texts.titleMedium,
                   ),
-                  onSubmitted: (q) => q.trim().isEmpty ? null : ask(setDialogState),
                 ),
-                if (asking)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 12),
-                    child: Center(child: CircularProgressIndicator()),
-                  ),
-                if (answer != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: SelectableText(answer!),
-                  ),
-                if (error != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-                  ),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: asking ? null : () => Navigator.of(dialogContext).pop(),
-              child: const Text('Close'),
+            content: SizedBox(
+              width: 480,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: double.maxFinite,
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                    decoration: BoxDecoration(
+                      color: colors.primary.withValues(alpha: 0.08),
+                      borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+                      border: Border(
+                        left: BorderSide(color: colors.primary, width: 3),
+                      ),
+                    ),
+                    child: Text(
+                      passage,
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontStyle: FontStyle.italic,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: controller,
+                    enabled: !asking,
+                    decoration: InputDecoration(
+                      hintText: 'e.g. Explain this metaphor',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      isDense: true,
+                    ),
+                    onSubmitted: (q) => q.trim().isEmpty ? null : ask(setDialogState),
+                  ),
+                  if (asking)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 14),
+                      child: Center(
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                    ),
+                  if (answer != null)
+                    Container(
+                      width: double.maxFinite,
+                      margin: const EdgeInsets.only(top: 14),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: colors.primaryContainer.withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: colors.primary.withValues(alpha: 0.25),
+                        ),
+                      ),
+                      child: SelectableText(
+                        answer!,
+                        style: const TextStyle(height: 1.4),
+                      ),
+                    ),
+                  if (error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(Icons.error_outline, size: 16, color: colors.error),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              error!,
+                              style: TextStyle(color: colors.error, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
             ),
-            FilledButton(
-              onPressed: asking ? null : () => ask(setDialogState),
-              child: const Text('Ask'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: asking ? null : () => Navigator.of(dialogContext).pop(),
+                child: const Text('Close'),
+              ),
+              FilledButton.icon(
+                onPressed: asking ? null : () => ask(setDialogState),
+                icon: const Icon(Icons.send_rounded, size: 16),
+                label: const Text('Ask'),
+              ),
+            ],
+          );
+        },
       ),
     );
 
@@ -250,31 +326,96 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (parsed == null) return;
     showModalBottomSheet<void>(
       context: context,
-      builder: (sheetContext) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text(
-                'Contents',
-                style: Theme.of(sheetContext).textTheme.titleLarge,
-              ),
+      builder: (sheetContext) {
+        final colors = sheetContext.colors;
+        final texts = sheetContext.texts;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SheetHandle(),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 12),
+                  child: Row(
+                    children: [
+                      Text('Contents', style: texts.titleLarge),
+                      const SizedBox(width: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: colors.primaryContainer.withValues(alpha: 0.4),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '${parsed.chapters.length} chapters',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: colors.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                const SizedBox(height: 6),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: parsed.chapters.length,
+                    itemBuilder: (context, i) {
+                      final isCurrent = i == state.currentChapterIndex;
+                      return ListTile(
+                        selected: isCurrent,
+                        selectedTileColor: colors.primaryContainer.withValues(alpha: 0.4),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        leading: Container(
+                          width: 34,
+                          height: 34,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: isCurrent
+                                ? colors.primary
+                                : colors.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '${i + 1}',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: isCurrent ? colors.onPrimary : colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        title: Text(
+                          parsed.chapters[i].title,
+                          style: TextStyle(
+                            fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${parsed.chapters[i].paragraphCount} paragraphs',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                        onTap: () {
+                          Navigator.of(sheetContext).pop();
+                          _goToChapter(i);
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
-            for (var i = 0; i < parsed.chapters.length; i++)
-              ListTile(
-                selected: i == state.currentChapterIndex,
-                leading: Text('${i + 1}'),
-                title: Text(parsed.chapters[i].title),
-                subtitle: Text('${parsed.chapters[i].paragraphCount} paragraphs'),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  _goToChapter(i);
-                },
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -301,14 +442,41 @@ class _ReaderScreenState extends State<ReaderScreen> {
         }
 
         if (state.parsing || (state.parsedBook == null && state.parseError == null)) {
+          final colors = context.colors;
           return Scaffold(
             appBar: AppBar(title: Text(widget.book.title)),
-            body: const Center(child: CircularProgressIndicator()),
+            body: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 72,
+                    height: 72,
+                    decoration: BoxDecoration(
+                      color: colors.primary.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Padding(
+                      padding: EdgeInsets.all(22),
+                      child: CircularProgressIndicator(strokeWidth: 3),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Opening…',
+                    style: context.texts.labelLarge?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           );
         }
 
         final error = state.parseError;
         if (error != null) {
+          final colors = context.colors;
           return Scaffold(
             appBar: AppBar(title: Text(widget.book.title)),
             body: Center(
@@ -317,12 +485,30 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.error_outline, size: 48, color: Theme.of(context).colorScheme.error),
-                    const SizedBox(height: 12),
-                    Text('Could not open this book',
-                        style: Theme.of(context).textTheme.titleMedium),
+                    Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: colors.errorContainer.withValues(alpha: 0.5),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.error_outline,
+                        size: 32,
+                        color: colors.onErrorContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Text('Could not open this book', style: context.texts.titleMedium),
                     const SizedBox(height: 8),
-                    Text(error, textAlign: TextAlign.center),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 360),
+                      child: Text(
+                        error,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: colors.onSurfaceVariant),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -342,17 +528,17 @@ class _ReaderScreenState extends State<ReaderScreen> {
             actions: [
               IconButton(
                 tooltip: 'Auto-translate chapter',
-                icon: const Icon(Icons.translate),
+                icon: const Icon(Icons.translate_rounded),
                 onPressed: _translateChapter,
               ),
               IconButton(
                 tooltip: 'Reader settings',
-                icon: const Icon(Icons.text_fields),
+                icon: const Icon(Icons.text_fields_rounded),
                 onPressed: _showReaderControls,
               ),
               IconButton(
                 tooltip: 'Table of contents',
-                icon: const Icon(Icons.list),
+                icon: const Icon(Icons.list_rounded),
                 onPressed: _showTableOfContents,
               ),
             ],
@@ -371,12 +557,20 @@ class _ReaderScreenState extends State<ReaderScreen> {
                             _scrollToTop();
                           }
                         : null,
-                    icon: const Icon(Icons.chevron_left),
+                    icon: const Icon(Icons.chevron_left_rounded),
                     label: const Text('Previous'),
                   ),
-                  Text(
-                    '${index + 1} / ${parsed.chapters.length}',
-                    style: Theme.of(context).textTheme.labelMedium,
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: context.colors.surfaceContainerHighest.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: AppColors.hairline),
+                    ),
+                    child: Text(
+                      '${index + 1} / ${parsed.chapters.length}',
+                      style: context.texts.labelMedium,
+                    ),
                   ),
                   TextButton.icon(
                     onPressed: index < parsed.chapters.length - 1
@@ -387,7 +581,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           }
                         : null,
                     label: const Text('Next'),
-                    icon: const Icon(Icons.chevron_right),
+                    icon: const Icon(Icons.chevron_right_rounded),
                   ),
                 ],
               ),
@@ -447,12 +641,20 @@ class _ChapterEndNav extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(top: 24),
+      padding: const EdgeInsets.only(top: 28),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          TextButton(onPressed: hasPrev ? onPrev : null, child: const Text('← Previous chapter')),
-          TextButton(onPressed: hasNext ? onNext : null, child: const Text('Next chapter →')),
+          OutlinedButton.icon(
+            onPressed: hasPrev ? onPrev : null,
+            icon: const Icon(Icons.chevron_left_rounded, size: 18),
+            label: const Text('Previous chapter'),
+          ),
+          FilledButton.tonalIcon(
+            onPressed: hasNext ? onNext : null,
+            label: const Text('Next chapter'),
+            icon: const Icon(Icons.chevron_right_rounded, size: 18),
+          ),
         ],
       ),
     );
@@ -487,7 +689,7 @@ class _ParagraphView extends StatelessWidget {
     final error = state.errorFor(paragraphId);
     final result = state.chapterTranslations[paragraphId];
     final showNotes = state.showNotes;
-    final scheme = Theme.of(context).colorScheme;
+    final scheme = context.colors;
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -507,17 +709,26 @@ class _ParagraphView extends StatelessWidget {
               ),
             ),
             if (isLoading)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
                 child: Row(
                   children: [
                     SizedBox(
                       width: 14,
                       height: 14,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: scheme.primary,
+                      ),
                     ),
-                    SizedBox(width: 8),
-                    Text('Translating…'),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Translating…',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -543,7 +754,7 @@ class _ParagraphView extends StatelessWidget {
                   children: [
                     Row(
                       children: [
-                        Icon(Icons.translate, size: 14, color: scheme.primary),
+                        Icon(Icons.translate_rounded, size: 14, color: scheme.primary),
                         const SizedBox(width: 6),
                         Text(
                           state.llmConfig.targetLanguageName,
@@ -602,52 +813,84 @@ class _ReaderControlsSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
+    final colors = context.colors;
+    final texts = context.texts;
+
+    Widget valueChip(String label) => Container(
+          width: 56,
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          decoration: BoxDecoration(
+            color: colors.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        );
+
+    Widget sliderRow({
+      required IconData icon,
+      required Widget slider,
+      required String chipLabel,
+    }) =>
+        Row(
+          children: [
+            Icon(icon, size: 20, color: colors.onSurfaceVariant),
+            const SizedBox(width: 12),
+            Expanded(child: slider),
+            const SizedBox(width: 12),
+            valueChip(chipLabel),
+          ],
+        );
+
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Reading', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                const Icon(Icons.format_size),
-                Expanded(
-                  child: Slider(
-                    value: state.fontSize.clamp(14, 28),
-                    min: 14,
-                    max: 28,
-                    divisions: 14,
-                    label: state.fontSize.toStringAsFixed(0),
-                    onChanged: (v) => state.setFontSize(v),
-                  ),
-                ),
-                Text('${state.fontSize.toStringAsFixed(0)} pt'),
-              ],
+            const SheetHandle(),
+            const SizedBox(height: 10),
+            Text('Reading', style: texts.titleLarge),
+            const SizedBox(height: 18),
+            sliderRow(
+              icon: Icons.format_size_rounded,
+              slider: Slider(
+                value: state.fontSize.clamp(14, 28),
+                min: 14,
+                max: 28,
+                divisions: 14,
+                label: state.fontSize.toStringAsFixed(0),
+                onChanged: (v) => state.setFontSize(v),
+              ),
+              chipLabel: '${state.fontSize.toStringAsFixed(0)} pt',
             ),
-            Row(
-              children: [
-                const Icon(Icons.space_bar),
-                Expanded(
-                  child: Slider(
-                    value: state.lineHeight.clamp(1.2, 2.2),
-                    min: 1.2,
-                    max: 2.2,
-                    divisions: 10,
-                    label: state.lineHeight.toStringAsFixed(1),
-                    onChanged: (v) => state.setLineHeight(v),
-                  ),
-                ),
-                Text(state.lineHeight.toStringAsFixed(1)),
-              ],
+            sliderRow(
+              icon: Icons.space_bar_rounded,
+              slider: Slider(
+                value: state.lineHeight.clamp(1.2, 2.2),
+                min: 1.2,
+                max: 2.2,
+                divisions: 10,
+                label: state.lineHeight.toStringAsFixed(1),
+                onChanged: (v) => state.setLineHeight(v),
+              ),
+              chipLabel: state.lineHeight.toStringAsFixed(1),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Row(
               children: [
-                const Text('Font'),
-                const SizedBox(width: 16),
+                Icon(Icons.font_download_rounded, size: 20, color: colors.onSurfaceVariant),
+                const SizedBox(width: 12),
+                Text('Font', style: texts.labelLarge),
+                const SizedBox(width: 20),
                 ToggleButtons(
                   isSelected: [
                     state.fontFamily == 'serif',
@@ -655,6 +898,10 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ],
                   onPressed: (i) =>
                       state.setFontFamily(i == 0 ? 'serif' : 'sans'),
+                  borderRadius: BorderRadius.circular(10),
+                  fillColor: colors.primary.withValues(alpha: 0.18),
+                  selectedColor: colors.primary,
+                  constraints: const BoxConstraints(minHeight: 38, minWidth: 44),
                   children: const [
                     Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),
@@ -668,10 +915,14 @@ class _ReaderControlsSheet extends StatelessWidget {
                 ),
               ],
             ),
+            const Divider(height: 28),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Show AI notes'),
-              subtitle: const Text('Short grammar / word notes under translations'),
+              subtitle: const Text(
+                'Short grammar / word notes under translations',
+                style: TextStyle(fontSize: 12.5),
+              ),
               value: state.showNotes,
               onChanged: state.setShowNotes,
             ),
