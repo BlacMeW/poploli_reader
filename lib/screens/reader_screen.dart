@@ -308,13 +308,28 @@ class _ReaderScreenState extends State<ReaderScreen> {
     };
     try {
       await state.translateChapter(parsed, index, ids, texts);
+      if (!mounted) return;
+      final failed = state.failedParagraphCount;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            failed > 0
+                ? 'Translation finished with $failed failed paragraph${failed == 1 ? '' : 's'} — tap a paragraph to retry'
+                : 'Chapter translated',
+          ),
+        ),
+      );
     } on LlmException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(e.message)));
       }
-    } catch (_) {
-      // Errors surface inline per paragraph.
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e')),
+        );
+      }
     }
   }
 
@@ -808,11 +823,58 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 ),
                 title: Text(chapter.title, overflow: TextOverflow.ellipsis),
                 actions: [
-                  IconButton(
-                    tooltip: 'Auto-translate chapter',
-                    icon: const Icon(Icons.translate_rounded),
-                    onPressed: _translateChapter,
-                  ),
+                  if (state.translating)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    state.translationDoneParagraphs > 0 &&
+                                            state.translationTotalParagraphs > 0
+                                        ? '${state.translationDoneParagraphs}/${state.translationTotalParagraphs} paragraphs'
+                                        : (state.translationProgress ?? 'Translating...'),
+                                    style: context.texts.bodySmall,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                GestureDetector(
+                                  onTap: state.cancelTranslation,
+                                  child: Text(
+                                    'Cancel',
+                                    style: context.texts.bodySmall?.copyWith(
+                                      color: context.colors.error,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            LinearProgressIndicator(
+                              value: state.translationTotalParagraphs > 0
+                                  ? state.translationDoneParagraphs /
+                                      state.translationTotalParagraphs
+                                  : null,
+                              minHeight: 3,
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'Auto-translate chapter',
+                      icon: const Icon(Icons.translate_rounded),
+                      onPressed: _translateChapter,
+                    ),
                   IconButton(
                     tooltip: 'Reader settings',
                     icon: const Icon(Icons.text_fields_rounded),

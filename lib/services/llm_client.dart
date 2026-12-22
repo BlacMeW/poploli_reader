@@ -19,6 +19,7 @@ class LlmClient {
     required LlmConfig config,
     required Map<String, String> paragraphs, // id -> text
     bool includeNotes = true,
+    String? context,
   }) async {
     if (!config.isConfigured) {
       throw const LlmException('AI provider is not configured. Open Settings to set the Base URL and model.');
@@ -35,15 +36,21 @@ You are a professional literary translator inside an ebook reader.
 Translate the user's paragraphs into ${config.targetLanguageName}.
 
 Rules:
-- Preserve the meaning, tone and style of the original literary text.
+${config.nonFiction ? '- This is a NON-FICTION book: translate precisely and naturally, favoring clarity, correct terminology and a neutral, informative tone over literary flourish.\n- Keep technical terms, formulas and proper nouns accurate; render them idiomatically in ${config.targetLanguageName}.' : '- Preserve the meaning, tone and style of the original literary text.\n- Keep the prose natural and idiomatic in ${config.targetLanguageName}, reading like a published translation.'}
 - Keep names and terms consistent across the batch.
 - Do NOT add commentary outside the JSON output.
 - Respond with ONLY a JSON array, no markdown fences.
+- Return exactly ${paragraphs.length} items — one per input paragraph, in the same order. Never merge, skip or split paragraphs.
 - Each element: {"id": "<the same id>", "translation": "<translated text"${includeNotes ? ', "note": "<short grammar/word note in ${config.targetLanguageName} or empty string>"' : ''}}
 ''';
 
+    final contextBlock = (context != null && context.trim().isNotEmpty)
+        ? 'For terminology and tone consistency, here is the previous '
+            'translation (do NOT translate it again):\n"""\n${context.trim()}\n"""\n\n'
+        : '';
+
     final userPrompt =
-        'Translate these paragraphs. Return a JSON array with one object per paragraph, ids: ${ids.join(', ')}\n\n$lines';
+        '${contextBlock}Translate these paragraphs. Return a JSON array with exactly ${ids.length} objects (one per paragraph), ids: ${ids.join(', ')}\n\n$lines';
 
     final content = await _chat(
       config: config,
@@ -132,6 +139,26 @@ Rules:
       throw LlmException('Failed to parse model list: $e');
     }
   }
+
+  /// Drafts per-book reading notes from [userPrompt] (built by
+  /// `notesDraftPrompt`). Returns raw model output; the caller cleans it with
+  /// `cleanNotesDraft`.
+  Future<String> draftBookNotes({
+    required LlmConfig config,
+    required String userPrompt,
+  }) =>
+      _chat(
+        config: config,
+        messages: [
+          {
+            'role': 'system',
+            'content':
+                'You draft concise reading notes that help a reader understand a book they are about to read. '
+                    'You write plain prose or short bullet points only — no headings, no markdown fences, no commentary about yourself.',
+          },
+          {'role': 'user', 'content': userPrompt},
+        ],
+      );
 
   /// Ask a free-form question about a passage (interactive explanation).
   Future<String> askAboutPassage({
@@ -243,22 +270,34 @@ Rules:
       if (decoded is! List) {
         throw const LlmException('AI response is not a JSON array.');
       }
+      final idSet = ids.toSet();
       final results = <String, TranslationResult>{};
       for (final item in decoded) {
         if (item is! Map<String, dynamic>) continue;
-        final id = item['id']?.toString();
+        final rawId = item['id']?.toString();
         final translation = item['translation']?.toString();
-        if (id == null || translation == null) continue;
+        if (translation == null) continue;
         final note = item['note']?.toString();
-        results[id] = TranslationResult(
-          paragraphId: id,
-          translation: translation,
-          note: (note == null || note.isEmpty) ? null : note,
-        );
+        // Trust the returned id only when it matches a paragraph we
+        // actually asked for; weaker models renumber or hallucinate ids,
+        // which previously produced translations keyed by ids no UI element
+        // knows about (chapter then looked "not translated").
+        final id = (rawId != null && idSet.contains(rawId))
+            ? rawId
+            : null;
+        if (id != null) {
+          results[id] = TranslationResult(
+            paragraphId: id,
+            translation: translation,
+            note: (note == null || note.isEmpty) ? null : note,
+          );
+        }
       }
-      // Fall back: if the model ignored ids, map positionally.
-      if (results.isEmpty && decoded.isNotEmpty) {
+      // Fall back: positionally map any paragraphs the id-matching pass
+      // missed (model ignored ids, returned foreign ids, or omitted items).
+      if (results.length < ids.length && decoded.isNotEmpty) {
         for (var i = 0; i < decoded.length && i < ids.length; i++) {
+          if (results.containsKey(ids[i])) continue;
           final item = decoded[i];
           if (item is Map<String, dynamic>) {
             final translation = item['translation']?.toString();

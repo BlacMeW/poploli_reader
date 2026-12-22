@@ -18,6 +18,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _apiKeyCtrl;
   late final TextEditingController _modelCtrl;
   late final TextEditingController _customLangCtrl;
+  late final TextEditingController _chunkBudgetCtrl;
+  late final TextEditingController _chunkParagraphsCtrl;
 
   late String _targetLanguage;
   bool _customLanguage = false;
@@ -70,6 +72,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _apiKeyCtrl = TextEditingController(text: config.apiKey);
     _modelCtrl = TextEditingController(text: config.model);
     _customLangCtrl = TextEditingController();
+    _chunkBudgetCtrl = TextEditingController(
+      text: config.chunkCharBudget.toString(),
+    );
+    _chunkParagraphsCtrl = TextEditingController(
+      text: config.chunkMaxParagraphs.toString(),
+    );
     if (_languages.contains(config.targetLanguageName)) {
       _targetLanguage = config.targetLanguageName;
     } else {
@@ -85,6 +93,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _apiKeyCtrl.dispose();
     _modelCtrl.dispose();
     _customLangCtrl.dispose();
+    _chunkBudgetCtrl.dispose();
+    _chunkParagraphsCtrl.dispose();
     super.dispose();
   }
 
@@ -318,6 +328,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
           const SizedBox(height: 28),
           _SectionHeader(
+            icon: Icons.science_rounded,
+            title: 'Chunked translation',
+            subtitle: 'How long texts are split for AI translation',
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _chunkBudgetCtrl,
+                  decoration: _fieldDecoration(
+                    label: 'Chunk size (characters)',
+                    hint: '4000',
+                    icon: Icons.straighten_rounded,
+                  ),
+                  keyboardType: TextInputType.number,
+                  autocorrect: false,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _chunkParagraphsCtrl,
+                  decoration: _fieldDecoration(
+                    label: 'Max paragraphs / chunk',
+                    hint: '4',
+                    icon: Icons.notes_rounded,
+                  ),
+                  keyboardType: TextInputType.number,
+                  autocorrect: false,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Long chapters are translated piece by piece, and each piece '
+            'appears on screen as soon as it finishes. Smaller values mean '
+            'translations show up sooner, but need more AI calls. '
+            'Set paragraphs to 1 to get them strictly one at a time. '
+            'Minimums: 500 characters and 1 paragraph.',
+            style: texts.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 28),
+          _SectionHeader(
             icon: Icons.auto_stories_rounded,
             title: 'Reader',
             subtitle: 'Typography and behavior',
@@ -543,6 +600,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         apiKey: _apiKeyCtrl.text.trim(),
         model: _modelCtrl.text.trim(),
         targetLanguageName: language,
+        chunkCharBudget:
+            int.tryParse(_chunkBudgetCtrl.text.trim()) ??
+                state.llmConfig.chunkCharBudget,
+        chunkMaxParagraphs:
+            int.tryParse(_chunkParagraphsCtrl.text.trim()) ??
+                state.llmConfig.chunkMaxParagraphs,
       ),
     );
     if (!mounted) return;

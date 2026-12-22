@@ -122,11 +122,24 @@ class LlmConfig {
   final String model; // e.g. gpt-4o-mini
   final String targetLanguageName; // e.g. 'Vietnamese'
 
+  /// Soft character budget per translation chunk (prompt size control).
+  final int chunkCharBudget;
+
+  /// Maximum number of paragraphs sent in one translation chunk.
+  final int chunkMaxParagraphs;
+
+  /// When true, the system prompt treats the book as non-fiction
+  /// (facts, terminology, formal register) instead of narrative prose.
+  final bool nonFiction;
+
   const LlmConfig({
     required this.baseUrl,
     required this.apiKey,
     required this.model,
     required this.targetLanguageName,
+    this.chunkCharBudget = 4000,
+    this.chunkMaxParagraphs = 4,
+    this.nonFiction = false,
   });
 
   /// Whether the minimum settings needed to call the provider are present.
@@ -139,12 +152,18 @@ class LlmConfig {
     String? apiKey,
     String? model,
     String? targetLanguageName,
+    int? chunkCharBudget,
+    int? chunkMaxParagraphs,
+    bool? nonFiction,
   }) {
     return LlmConfig(
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: apiKey ?? this.apiKey,
       model: model ?? this.model,
       targetLanguageName: targetLanguageName ?? this.targetLanguageName,
+      chunkCharBudget: chunkCharBudget ?? this.chunkCharBudget,
+      chunkMaxParagraphs: chunkMaxParagraphs ?? this.chunkMaxParagraphs,
+      nonFiction: nonFiction ?? this.nonFiction,
     );
   }
 }
