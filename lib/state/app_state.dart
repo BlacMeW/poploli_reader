@@ -190,6 +190,9 @@ class AppState extends ChangeNotifier {
               0,
               chapters.length - 1,
             );
+      // Per-book translation extras: glossary masking rules and reading notes.
+      _glossary = await repo.loadGlossary(book.id);
+      _notes = await repo.loadNotes(book.id);
     } catch (e) {
       _parseError = e is BookParseException ? e.message : e.toString();
       _parsedBook = null;
@@ -214,6 +217,15 @@ class AppState extends ChangeNotifier {
     _parsedBook = null;
     _parseError = null;
     _currentChapterIndex = 0;
+    // Drop per-book translation state so the next book starts clean.
+    _glossary = Glossary.empty;
+    _notes = '';
+    _chapterTranslations = {};
+    _flaggedParagraphs = <String>{};
+    _paragraphIssues.clear();
+    _paragraphErrors.clear();
+    _loadingParagraphs.clear();
+    _currentChapterId = null;
     notifyListeners();
   }
 
@@ -444,6 +456,13 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Toggles the non-fiction system-prompt mode, persisted with the config.
+  Future<void> saveNonFiction(bool value) async {
+    _llmConfig = _llmConfig.copyWith(nonFiction: value);
+    await repo.saveLlmConfig(_llmConfig);
+    notifyListeners();
+  }
+
   int get translationDoneParagraphs => _translationDoneParagraphs;
   int get translationTotalParagraphs => _translationTotalParagraphs;
 
@@ -475,8 +494,8 @@ class AppState extends ChangeNotifier {
           'The AI did not return a translation for this paragraph.',
         );
       }
+      // _applyValidation stores the unmasked, validated result itself.
       _applyValidation(paragraphId, masked, result);
-      _chapterTranslations[paragraphId] = result;
       await _cacheChapter();
       notifyListeners();
       return result;
@@ -585,6 +604,7 @@ class AppState extends ChangeNotifier {
     Map<String, String> texts,
   ) async {
     final chapterId = book.chapters[chapterIndex].id;
+    _currentChapterId = chapterId;
     // Only translate what we don't already have.
     final pending = <String, String>{};
     for (final id in paragraphIds) {
@@ -607,15 +627,25 @@ class AppState extends ChangeNotifier {
 
     // Book memory: notes + previously translated paragraphs of this chapter
     // give the model context for consistent terminology across the whole run.
-    final memory = BookMemory.memoryBlock(
-      notes: _notes,
-      previous: _memoryPairsFor(book, chapterIndex, paragraphIds, texts),
-    );
+    var firstPending = paragraphIds.length;
+    for (var i = 0; i < paragraphIds.length; i++) {
+      if (pending.containsKey(paragraphIds[i])) {
+        firstPending = i;
+        break;
+      }
+    }
+    final previous = previousPairs(
+      index: firstPending,
+      sameChapter: (_) => true,
+      pairAt: (i) => _translatedPairAt(paragraphIds, texts, i),
+    ).pairs;
+    final (memoryInstruction, memoryReference) =
+        memoryBlock(notes: _notes, previous: previous);
     String? memoryContext;
-    if (memory.instruction.isNotEmpty || memory.referenceBlock.isNotEmpty) {
+    if (memoryInstruction.isNotEmpty || memoryReference.isNotEmpty) {
       final parts = <String>[
-        if (memory.instruction.isNotEmpty) memory.instruction,
-        if (memory.referenceBlock.isNotEmpty) memory.referenceBlock,
+        if (memoryInstruction.isNotEmpty) memoryInstruction,
+        if (memoryReference.isNotEmpty) memoryReference,
       ];
       memoryContext = parts.join('\n\n');
     }
@@ -677,9 +707,11 @@ class AppState extends ChangeNotifier {
           for (final entry in results.entries) {
             final masked = maskedById[entry.key];
             if (masked != null) {
+              // _applyValidation validates and stores the UNMASKED result.
               _applyValidation(entry.key, masked, entry.value);
+            } else {
+              _chapterTranslations[entry.key] = entry.value;
             }
-            _chapterTranslations[entry.key] = entry.value;
           }
           _translationDoneParagraphs += chunk.length;
           contextTail = _contextTailFrom(results);
@@ -759,6 +791,22 @@ class AppState extends ChangeNotifier {
         : text.substring(text.length - _contextTailChars);
   }
 
+  /// Returns the already-stored source=>translation pair at [index], or null
+  /// when that paragraph has no (or an incomplete) translation yet.
+  TranslatedPair? _translatedPairAt(
+    List<String> paragraphIds,
+    Map<String, String> texts,
+    int index,
+  ) {
+    if (index < 0 || index >= paragraphIds.length) return null;
+    final id = paragraphIds[index];
+    final source = texts[id];
+    final translation = _chapterTranslations[id]?.translation;
+    if (source == null || source.trim().isEmpty) return null;
+    if (translation == null || translation.trim().isEmpty) return null;
+    return (source: source, translation: translation);
+  }
+
   Future<void> _cacheChapter() async {
     final book = _parsedBook;
     if (book == null) return;
@@ -773,6 +821,7 @@ class AppState extends ChangeNotifier {
       chapterId,
       _llmConfig,
       _chapterTranslations,
+      glossarySig: _glossarySig,
     );
   }
 
@@ -783,20 +832,80 @@ class AppState extends ChangeNotifier {
   ) async {
     final b = _currentBook;
     if (b == null) return;
+    final chapterId = book.chapters[chapterIndex].id;
+    _currentChapterId = chapterId;
     _chapterTranslations = {};
     _paragraphErrors.clear();
     final cached = await repo.loadCachedTranslations(
       b.id,
-      book.chapters[chapterIndex].id,
+      chapterId,
       _llmConfig,
+      glossarySig: _glossarySig,
     );
     if (cached != null) _chapterTranslations.addAll(cached);
+    // Restore validation flags so the flagged-only filter survives reloads.
+    // Detailed issues stay empty until the chapter is re-validated.
+    final flagIds = await repo.loadFlags(b.id, chapterId);
+    _flaggedParagraphs = flagIds.toSet();
+    _paragraphIssues.clear();
     notifyListeners();
   }
 
   void clearChapterTranslations() {
     _chapterTranslations = {};
     _paragraphErrors.clear();
+    _flaggedParagraphs = <String>{};
+    _paragraphIssues.clear();
+    _currentChapterId = null;
     notifyListeners();
+  }
+
+  /// Remove the validation flag (and its cached issues) for a paragraph.
+  void clearFlag(String paragraphId) {
+    _flaggedParagraphs.remove(paragraphId);
+    _paragraphIssues.remove(paragraphId);
+    _persistFlags();
+    notifyListeners();
+  }
+
+  /// Drop any cached translation/error for a paragraph and translate again —
+  /// used by the "re-translate" action on flagged results.
+  Future<TranslationResult?> retranslateParagraph(String paragraphId, String text) {
+    _chapterTranslations.remove(paragraphId);
+    _paragraphErrors.remove(paragraphId);
+    return translateParagraph(paragraphId, text);
+  }
+
+  /// Ask the model to draft per-book reading notes from excerpts of the
+  /// current book, then save them. Returns the saved draft, or null when
+  /// nothing was drafted (no book open / already drafting).
+  Future<String?> draftBookNotes() async {
+    if (_draftingNotes) return null;
+    final book = _parsedBook;
+    if (book == null) return null;
+    _draftingNotes = true;
+    notifyListeners();
+    try {
+      final chapterTexts = [
+        for (final c in book.chapters) c.paragraphs,
+      ];
+      final excerpts = notesExcerpts(chapterTexts);
+      final prompt = notesDraftPrompt(
+        title: book.title,
+        targetLang: _llmConfig.targetLanguageName,
+        excerpts: excerpts,
+        knowledge: _llmConfig.nonFiction,
+      );
+      final reply = await llm.draftBookNotes(
+        config: _llmConfig,
+        userPrompt: prompt,
+      );
+      final cleaned = cleanNotesDraft(reply);
+      await saveNotes(cleaned);
+      return cleaned;
+    } finally {
+      _draftingNotes = false;
+      notifyListeners();
+    }
   }
 }

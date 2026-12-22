@@ -131,19 +131,26 @@ class _ReaderScreenState extends State<ReaderScreen> {
       _chapterPages = [];
       return;
     }
-    final paragraphs = parsed.chapters[index].paragraphs;
+    // Flagged-only mode: paginate over the filtered paragraph list, but
+    // keep the ORIGINAL chapter indices so paragraph ids ('p-$i') and
+    // cached translations stay aligned.
+    final s = context.read<AppState>();
+    final indices = <int>[
+      for (int i = 0; i < parsed.chapters[index].paragraphs.length; i++)
+        if (!s.flaggedOnly || s.flaggedParagraphs.contains('p-$i')) i,
+    ];
     final per = _paragraphsPerPage();
     // In double-page mode a unit is a spread holding TWO pages, so each
     // page keeps the same content density as a single-mode page and the
     // spread visibly reads like two physical book pages side by side.
-    final chunk = context.read<AppState>().pageView == 'double' ? per * 2 : per;
+    final chunk = s.pageView == 'double' ? per * 2 : per;
     final pages = <List<int>>[];
     // Advance by the full chunk so consecutive pages NEVER overlap.
     // (Advancing by `per` while filling `per * 2` caused the left and
     // right columns of a spread to duplicate paragraphs.)
-    for (int i = 0; i < paragraphs.length; i += chunk) {
-      final end = (i + chunk).clamp(0, paragraphs.length);
-      pages.add(List<int>.generate(end - i, (k) => i + k));
+    for (int i = 0; i < indices.length; i += chunk) {
+      final end = (i + chunk).clamp(0, indices.length);
+      pages.add(indices.sublist(i, end));
     }
     _chapterPages = pages;
     // Re-chunking (e.g. after a font-size change shrinks the page count)
@@ -772,7 +779,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         // If a setting that affects pagination changed, jump to the top of
         // the (new) current page after layout so the effect is visible.
         final chunkKey =
-            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}';
+            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}:${state.flaggedOnly}';
         if (chunkKey != _lastChunkKey) {
           final isFirst = _lastChunkKey.isEmpty;
           _lastChunkKey = chunkKey;
@@ -961,6 +968,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         fontFamily: fontFamily,
                         onTranslate: _translateParagraph,
                         onAskAi: _askAi,
+                        onRetranslate: (id) => state.retranslateParagraph(
+                          id,
+                          chapter.paragraphs[i],
+                        ),
                       );
 
                       Widget endNav() => _ChapterEndNav(
@@ -1121,6 +1132,7 @@ class _ParagraphView extends StatelessWidget {
   final FontFamily fontFamily;
   final void Function(String id, String text) onTranslate;
   final void Function(String passage) onAskAi;
+  final Future<void> Function(String id) onRetranslate;
 
   const _ParagraphView({
     required this.paragraphId,
@@ -1130,6 +1142,7 @@ class _ParagraphView extends StatelessWidget {
     required this.fontFamily,
     required this.onTranslate,
     required this.onAskAi,
+    required this.onRetranslate,
   });
 
   @override
@@ -1140,6 +1153,7 @@ class _ParagraphView extends StatelessWidget {
     final result = state.chapterTranslations[paragraphId];
     final showNotes = state.showNotes;
     final scheme = context.colors;
+    final issues = state.issuesFor(paragraphId);
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -1190,78 +1204,322 @@ class _ParagraphView extends StatelessWidget {
                   style: TextStyle(fontSize: 13, color: scheme.error),
                 ),
               ),
-            if (result != null)
-              Container(
-                margin: const EdgeInsets.only(top: 10),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: scheme.primaryContainer.withValues(alpha: 0.35),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: scheme.primary.withValues(alpha: 0.3),
+            if (result != null) ...[
+              if (issues.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Icon(
+                        Icons.warning_amber_rounded,
+                        size: 14,
+                        color: scheme.error,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 2,
+                        children: [
+                          for (final issue in issues)
+                            Text(
+                              issue.label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: scheme.error,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 10),
+              if (state.bilingualMode == 'interleaved')
+                _InterleavedTranslation(result: result)
+              else if (state.bilingualMode == 'sideBySide')
+                _SideBySideTranslation(
+                  sourceText: text,
+                  result: result,
+                  fontSize: fontSize,
+                  lineHeight: lineHeight,
+                  fontFamily: fontFamily,
+                  showNotes: showNotes,
+                  onRetranslate: () => onRetranslate(paragraphId),
+                )
+              else
+                _BoxedTranslation(
+                  result: result,
+                  fontSize: fontSize,
+                  lineHeight: lineHeight,
+                  showNotes: showNotes,
+                  onRetranslate: () => onRetranslate(paragraphId),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Shared "re-translate" icon button used by the boxed and side-by-side
+/// layouts. The inner GestureDetector claims the tap before the paragraph's
+/// outer tap-to-translate handler.
+Widget _retranslateButton(ColorScheme scheme, Future<void> Function() onTap) {
+  return GestureDetector(
+    onTap: onTap,
+    child: Tooltip(
+      message: 'Re-translate this paragraph',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: Icon(Icons.refresh_rounded, size: 16, color: scheme.primary),
+      ),
+    ),
+  );
+}
+
+/// Translation under the source paragraph with no container chrome
+/// (interleaved bilingual mode).
+class _InterleavedTranslation extends StatelessWidget {
+  final TranslationResult result;
+
+  const _InterleavedTranslation({required this.result});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colors;
+    final note = result.note;
+    final hasNote = note != null && note.trim().isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SelectableText(
+          result.translation,
+          style: TextStyle(
+            fontSize: 15,
+            height: 1.5,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        if (hasNote) ...[
+          const SizedBox(height: 6),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.lightbulb_outline, size: 13, color: scheme.onSurfaceVariant),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  note,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    fontStyle: FontStyle.italic,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Source and translation as two columns separated by a divider
+/// (side-by-side bilingual mode). Intentionally per-paragraph: each page
+/// column stays coherent without a page-level split layout.
+class _SideBySideTranslation extends StatelessWidget {
+  final String sourceText;
+  final TranslationResult result;
+  final double fontSize;
+  final double lineHeight;
+  final FontFamily fontFamily;
+  final bool showNotes;
+  final Future<void> Function() onRetranslate;
+
+  const _SideBySideTranslation({
+    required this.sourceText,
+    required this.result,
+    required this.fontSize,
+    required this.lineHeight,
+    required this.fontFamily,
+    required this.showNotes,
+    required this.onRetranslate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colors;
+    final langName = context.read<AppState>().llmConfig.targetLanguageName;
+    final note = result.note;
+    final hasNote = showNotes && note != null && note.trim().isNotEmpty;
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.3)),
+        color: scheme.primaryContainer.withValues(alpha: 0.18),
+      ),
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: SelectableText(
+                  sourceText,
+                  style: TextStyle(
+                    fontSize: fontSize,
+                    height: lineHeight,
+                    fontFamily: fontFamily.name,
+                  ),
+                ),
+              ),
+            ),
+            VerticalDivider(
+              width: 1,
+              thickness: 1,
+              color: scheme.primary.withValues(alpha: 0.3),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
-                        Icon(
-                          Icons.translate_rounded,
-                          size: 14,
-                          color: scheme.primary,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          state.llmConfig.targetLanguageName,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: scheme.primary,
+                        Icon(Icons.translate_rounded, size: 13, color: scheme.primary),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            langName,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.primary,
+                            ),
                           ),
                         ),
+                        _retranslateButton(scheme, onRetranslate),
                       ],
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 4),
                     SelectableText(
                       result.translation,
                       style: TextStyle(
                         fontSize: fontSize * 0.95,
                         height: lineHeight,
+                        color: scheme.onSurfaceVariant,
                       ),
                     ),
-                    if (showNotes &&
-                        result.note != null &&
-                        result.note!.trim().isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: scheme.surfaceContainerHighest.withValues(
-                            alpha: 0.5,
-                          ),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.lightbulb_outline, size: 14),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                result.note!,
-                                style: const TextStyle(fontSize: 12.5),
-                              ),
-                            ),
-                          ],
+                    if (hasNote) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        note,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.4,
+                          fontStyle: FontStyle.italic,
+                          color: scheme.onSurfaceVariant,
                         ),
                       ),
                     ],
                   ],
                 ),
               ),
+            ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// The default bordered translation card (bilingual mode off).
+class _BoxedTranslation extends StatelessWidget {
+  final TranslationResult result;
+  final double fontSize;
+  final double lineHeight;
+  final bool showNotes;
+  final Future<void> Function() onRetranslate;
+
+  const _BoxedTranslation({
+    required this.result,
+    required this.fontSize,
+    required this.lineHeight,
+    required this.showNotes,
+    required this.onRetranslate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colors;
+    final langName = context.read<AppState>().llmConfig.targetLanguageName;
+    final note = result.note;
+    final hasNote = showNotes && note != null && note.trim().isNotEmpty;
+    return Container(
+      margin: EdgeInsets.zero,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.translate_rounded, size: 14, color: scheme.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  langName,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.primary,
+                  ),
+                ),
+              ),
+              _retranslateButton(scheme, onRetranslate),
+            ],
+          ),
+          const SizedBox(height: 6),
+          SelectableText(
+            result.translation,
+            style: TextStyle(fontSize: fontSize * 0.95, height: lineHeight),
+          ),
+          if (hasNote) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.lightbulb_outline, size: 14),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(note, style: const TextStyle(fontSize: 12.5)),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -1483,6 +1741,36 @@ class _ReaderControlsSheet extends StatelessWidget {
                     ),
                   ],
                 ),
+                Row(
+                  children: [
+                    const SizedBox(width: 4),
+                    const Icon(Icons.translate, size: 18),
+                    const SizedBox(width: 10),
+                    const Text('Bilingual view',
+                        style:
+                            TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                    const Spacer(),
+                    ToggleButtons(
+                      isSelected: [
+                        state.bilingualMode == 'off',
+                        state.bilingualMode == 'interleaved',
+                        state.bilingualMode == 'sideBySide',
+                      ],
+                      onPressed: (i) => state.setBilingualMode(
+                          ['off', 'interleaved', 'sideBySide'][i]),
+                      borderRadius: BorderRadius.circular(10),
+                      fillColor: colors.primary.withValues(alpha: 0.18),
+                      selectedColor: colors.primary,
+                      constraints:
+                          const BoxConstraints(minHeight: 38, minWidth: 44),
+                      children: const [
+                        Icon(Icons.close, size: 18),
+                        Icon(Icons.view_day_outlined, size: 18),
+                        Icon(Icons.view_column_outlined, size: 18),
+                      ],
+                    ),
+                  ],
+                ),
                 const Divider(height: 28),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1493,6 +1781,16 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ),
                   value: state.showNotes,
                   onChanged: state.setShowNotes,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Show flagged paragraphs only'),
+                  subtitle: const Text(
+                    'Hide paragraphs without validation flags',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  value: state.flaggedOnly,
+                  onChanged: state.setFlaggedOnly,
                 ),
               ],
             ),
