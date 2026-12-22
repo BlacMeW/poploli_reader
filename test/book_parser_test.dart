@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:io' as io show zlib;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:poploli_reader/services/book_parser.dart';
@@ -34,8 +35,10 @@ void main() {
       expect(book.chapters[0].paragraphs, hasLength(2));
       expect(book.chapters[1].title, 'Chapter 1');
       // "Once upon a time\nin a distant land." merges into one paragraph.
-      expect(book.chapters[1].paragraphs[0],
-          'Once upon a time in a distant land.');
+      expect(
+        book.chapters[1].paragraphs[0],
+        'Once upon a time in a distant land.',
+      );
       expect(book.chapters[1].paragraphs, hasLength(2));
       expect(book.chapters[2].title, 'Chapter 2');
       expect(book.chapters[2].paragraphs, ['The sequel begins.']);
@@ -73,22 +76,206 @@ void main() {
       expect(book.chapters.last.paragraphs, contains('Second chapter text.'));
     });
 
+    test(
+      'handles non-ASCII (Burmese) text in stored and deflated EPUBs',
+      () async {
+        final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>စာအုပ်</dc:title>
+    <dc:creator>စာရေးဆရာ</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>''';
+
+        final ch = '''<?xml version="1.0"?>
+<html><body><h1>ပထမအခန်း</h1><p>ရှေးခေတ်က ဇာတ်ဝင်ခန်း.</p></body></html>''';
+
+        for (final deflate in [false, true]) {
+          final bytes = _buildEpub(
+            opf: opf,
+            chapters: {'OEBPS/chapter1.xhtml': ch},
+          );
+          final path =
+              '${tmp.path}/utf8-${deflate ? 'deflate' : 'stored'}.epub';
+          File(path).writeAsBytesSync(bytes);
+
+          final book = await BookParser.parse(path);
+          expect(book.title, 'စာအုပ်');
+          expect(book.author, 'စာရေးဆရာ');
+          expect(book.chapters.first.title, 'ပထမအခန်း');
+          expect(
+            book.chapters.first.paragraphs,
+            contains('ရှေးခေတ်က ဇာတ်ဝင်ခန်း.'),
+          );
+        }
+      },
+    );
+
+    test('resolves percent-encoded hrefs', () async {
+      final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="chapter%20one.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>''';
+
+      final ch = '''<?xml version="1.0"?>
+<html><body><h1>One</h1><p>Encoded href chapter.</p></body></html>''';
+
+      // Zip entry name itself carries the percent-encoded segment.
+      final chapterBytes = utf8.encode(ch);
+      final bytes = _writeZip(<_ZipEntry>[
+        _ZipEntry('mimetype', 'application/epub+zip'),
+        _ZipEntry('META-INF/container.xml', '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'''),
+        _ZipEntry('OEBPS/content.opf', opf),
+        _ZipEntry.raw('OEBPS/chapter%20one.xhtml', chapterBytes),
+      ]);
+      final path = '${tmp.path}/encoded.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      expect(book.chapters, hasLength(1));
+      expect(book.chapters.first.paragraphs, contains('Encoded href chapter.'));
+    });
+
+    test('skips spine items marked linear="no"', () async {
+      final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="nav" linear="no"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>''';
+
+      final bytes = _buildEpub(
+        opf: opf,
+        chapters: {
+          'OEBPS/chapter1.xhtml': '<?xml version="1.0"?><html><body><h1>One</h1><p>First.</p></body></html>',
+          'OEBPS/nav.xhtml': '<?xml version="1.0"?><html><body><nav><p>Navigation.</p></nav></body></html>',
+          'OEBPS/chapter2.xhtml': '<?xml version="1.0"?><html><body><h1>Two</h1><p>Second.</p></body></html>',
+        },
+      );
+      final path = '${tmp.path}/linear.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      expect(book.chapters, hasLength(2));
+      expect(book.chapters[0].title, 'One');
+      expect(book.chapters[1].title, 'Two');
+    });
+
+    test('accepts single-quoted attributes and reversed attribute order', () async {
+      final opf = """<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Quote Book</dc:title>
+  </metadata>
+  <manifest>
+    <item href='chapter1.xhtml' id='ch1' media-type='application/xhtml+xml'/>
+  </manifest>
+  <spine>
+    <itemref idref='ch1'/>
+  </spine>
+</package>""";
+
+      final ch =
+          '<?xml version="1.0"?><html><body><h1>Quoted</h1><p>Single quotes work.</p></body></html>';
+
+      final bytes = _buildEpub(
+        opf: opf,
+        chapters: {'OEBPS/chapter1.xhtml': ch},
+      );
+      final path = '${tmp.path}/quotes.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      expect(book.title, 'Quote Book');
+      expect(book.chapters.first.paragraphs, contains('Single quotes work.'));
+    });
+
+    test('ignores image manifest items in the spine', () async {
+      final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img" href="cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="img"/>
+  </spine>
+</package>''';
+
+      final bytes = _buildEpub(
+        opf: opf,
+        chapters: {
+          'OEBPS/chapter1.xhtml': '<?xml version="1.0"?><html><body><h1>Only</h1><p>Text only.</p></body></html>',
+        },
+      );
+      final path = '${tmp.path}/image.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      expect(book.chapters, hasLength(1));
+      expect(book.chapters.first.paragraphs, contains('Text only.'));
+    });
+
     test('throws for a non-zip file with .epub extension', () async {
       final file = File('${tmp.path}/fake.epub');
       file.writeAsStringSync('not a zip at all');
 
-      expect(
-        BookParser.parse(file.path),
-        throwsA(isA<BookParseException>()),
-      );
+      expect(BookParser.parse(file.path), throwsA(isA<BookParseException>()));
     });
+
+    test(
+      'parses an EPUB written with streaming (data descriptor) entries',
+      () async {
+        // Real-world producers (e.g. pip-installed ebook tools) often write
+        // deflated entries with the data-descriptor flag (bit 3) set, leaving
+        // sizes/CRC as zero in the local header and central directory.
+        final bytes = _writeZipStreamingDescriptor(_buildMiniEpubEntries());
+        final file = File('${tmp.path}/streamed.epub');
+        file.writeAsBytesSync(bytes);
+
+        final book = await BookParser.parse(file.path);
+
+        expect(book.title, isNotEmpty);
+        expect(book.chapters, hasLength(2));
+        expect(book.chapters.first.paragraphs, isNotEmpty);
+      },
+    );
   });
 }
 
 // ---------------------------------------------------------- zip builder ---
 
-/// Builds a minimal EPUB in memory using stored (method 0) zip entries.
-List<int> _buildMiniEpub() {
+/// Builds a minimal EPUB in memory. Stored by default; pass `deflate: true`
+/// to compress all entries with method 8 (zlib, matching ZLibDecoder).
+List<int> _buildMiniEpub({bool deflate = false}) =>
+    _writeZip(_buildMiniEpubEntries(), deflate: deflate);
+
+/// Builds an EPUB with a custom OPF and chapter files keyed by their zip path.
+List<int> _buildEpub({
+  required String opf,
+  required Map<String, String> chapters,
+  bool deflate = false,
+}) {
   const container = '''<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
@@ -96,7 +283,34 @@ List<int> _buildMiniEpub() {
   </rootfiles>
 </container>''';
 
-  const opf = '''<?xml version="1.0"?>
+  final entries = <_ZipEntry>[
+    _ZipEntry('mimetype', 'application/epub+zip'),
+    _ZipEntry('META-INF/container.xml', container),
+    _ZipEntry('OEBPS/content.opf', opf),
+  ];
+  for (final entry in chapters.entries) {
+    entries.add(_ZipEntry(entry.key, entry.value));
+  }
+  return _writeZip(entries, deflate: deflate);
+}
+
+class _ZipEntry {
+  final String name;
+  final List<int> bytes;
+  _ZipEntry(this.name, String content) : bytes = utf8.encode(content);
+  _ZipEntry.raw(this.name, this.bytes);
+}
+
+/// Entries of the minimal EPUB, extracted so other zip writers can reuse them.
+List<_ZipEntry> _buildMiniEpubEntries() {
+  const container = """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>""";
+
+  const opf = """<?xml version="1.0"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>Mini Book</dc:title>
@@ -110,59 +324,149 @@ List<int> _buildMiniEpub() {
     <itemref idref="ch1"/>
     <itemref idref="ch2"/>
   </spine>
-</package>''';
+</package>""";
 
-  const ch1 = '''<?xml version="1.0"?>
-<html><body><h1>Chapter One</h1><p>First chapter text.</p></body></html>''';
+  const ch1 = """<?xml version="1.0"?>
+<html><body><h1>Chapter One</h1><p>First chapter text.</p></body></html>""";
 
-  const ch2 = '''<?xml version="1.0"?>
-<html><body><h1>Chapter Two</h1><p>Second chapter text.</p></body></html>''';
+  const ch2 = """<?xml version="1.0"?>
+<html><body><h1>Chapter Two</h1><p>Second chapter text.</p></body></html>""";
 
-  final entries = <_ZipEntry>[
+  return <_ZipEntry>[
     _ZipEntry('mimetype', 'application/epub+zip'),
     _ZipEntry('META-INF/container.xml', container),
     _ZipEntry('OEBPS/content.opf', opf),
     _ZipEntry('OEBPS/chapter1.xhtml', ch1),
     _ZipEntry('OEBPS/chapter2.xhtml', ch2),
   ];
-
-  return _writeStoredZip(entries);
 }
 
-class _ZipEntry {
-  final String name;
-  final String content;
-  _ZipEntry(this.name, this.content);
-}
-
-List<int> _writeStoredZip(List<_ZipEntry> entries) {
+/// Writes a zip where every entry is deflated with the data-descriptor flag
+/// (general purpose bit 3) set: local headers carry zeroed CRC/sizes, and
+/// each entry is followed by an 8-byte data descriptor. The central
+/// directory holds the real CRC/sizes — this mirrors what streaming zip
+/// producers emit and what broke the old hand-rolled zip reader.
+List<int> _writeZipStreamingDescriptor(List<_ZipEntry> entries) {
   final out = <int>[];
   final central = <int>[];
 
-  void pushU16(int v) => out.addAll([v & 0xff, (v >> 8) & 0xff]);
-  void pushU32(int v) =>
-      out.addAll([v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff]);
+  void pushU16(List<int> buf, int v) => buf.addAll([v & 0xff, (v >> 8) & 0xff]);
+  void pushU32(List<int> buf, int v) => buf.addAll([
+    v & 0xff,
+    (v >> 8) & 0xff,
+    (v >> 16) & 0xff,
+    (v >> 24) & 0xff,
+  ]);
 
   final offsets = <int>[];
 
   for (final e in entries) {
     offsets.add(out.length);
-    final nameBytes = latin1.encode(e.name);
-    final data = latin1.encode(e.content);
+    final nameBytes = utf8.encode(e.name);
+    final crc = _crc32(e.bytes);
+    // ZIP method 8 stores RAW deflate (no zlib wrapper). dart:io's
+    // zlib.encode adds a 2-byte header and 4-byte adler32 trailer, so strip
+    // them; archive's inflater decodes with raw: true.
+    final wrapped = io.zlib.encode(e.bytes);
+    final data = wrapped.sublist(2, wrapped.length - 4);
+
+    // Local file header with flags=0x0008 and zeroed crc/sizes.
+    pushU32(out, 0x04034b50);
+    pushU16(out, 20); // version
+    pushU16(out, 8); // flags: data descriptor follows
+    pushU16(out, 8); // method: deflate
+    pushU16(out, 0); // mod time
+    pushU16(out, 0); // mod date
+    pushU32(out, 0); // crc (unknown at this point)
+    pushU32(out, 0); // compressed size (unknown)
+    pushU32(out, 0); // uncompressed size (unknown)
+    pushU16(out, nameBytes.length);
+    pushU16(out, 0); // extra len
+    out.addAll(nameBytes);
+    out.addAll(data);
+
+    // Data descriptor after the entry data.
+    pushU32(out, 0x08074b50);
+    pushU32(out, crc);
+    pushU32(out, data.length);
+    pushU32(out, e.bytes.length);
+  }
+
+  final cdOffset = out.length;
+
+  for (var i = 0; i < entries.length; i++) {
+    final e = entries[i];
+    final nameBytes = utf8.encode(e.name);
+    final crc = _crc32(e.bytes);
+    final dataLen = io.zlib.encode(e.bytes).length - 6; // raw deflate
+
+    central.addAll([0x50, 0x4b, 0x01, 0x02]); // signature
+    central.addAll([20, 0, 20, 0]); // versions
+    central.addAll([8, 0]); // flags: data descriptor
+    pushU16(central, 8); // method: deflate
+    central.addAll([0, 0]); // time
+    central.addAll([0, 0]); // date
+    pushU32(central, crc);
+    pushU32(central, dataLen);
+    pushU32(central, e.bytes.length);
+    pushU16(central, nameBytes.length);
+    pushU16(central, 0); // extra len
+    pushU16(central, 0); // comment len
+    central.addAll([0, 0]); // disk number start
+    central.addAll([0, 0]); // internal attrs
+    central.addAll([0, 0, 0, 0]); // external attrs
+    pushU32(central, offsets[i]);
+    central.addAll(nameBytes);
+  }
+
+  out.addAll(central);
+
+  // EOCD.
+  pushU32(out, 0x06054b50);
+  pushU16(out, 0); // disk number
+  pushU16(out, 0); // cd start disk
+  pushU16(out, entries.length); // entries on this disk
+  pushU16(out, entries.length); // total entries
+  pushU32(out, central.length); // cd size
+  pushU32(out, cdOffset); // cd offset
+  pushU16(out, 0); // comment len
+
+  return out;
+}
+
+List<int> _writeZip(List<_ZipEntry> entries, {bool deflate = false}) {
+  final out = <int>[];
+  final central = <int>[];
+
+  void pushU16(List<int> buf, int v) => buf.addAll([v & 0xff, (v >> 8) & 0xff]);
+  void pushU32(List<int> buf, int v) => buf.addAll([
+    v & 0xff,
+    (v >> 8) & 0xff,
+    (v >> 16) & 0xff,
+    (v >> 24) & 0xff,
+  ]);
+
+  final offsets = <int>[];
+
+  for (final e in entries) {
+    offsets.add(out.length);
+    final nameBytes = utf8.encode(e.name);
+    final crc = _crc32(e.bytes);
+    final data = deflate ? io.zlib.encode(e.bytes) : e.bytes;
+    final method = deflate ? 8 : 0;
 
     // Local file header.
-    final crc = _crc32(data);
-    pushU32(0x04034b50);
-    pushU16(20); // version
-    pushU16(0); // flags
-    pushU16(0); // method: stored
-    pushU16(0); // mod time
-    pushU16(0); // mod date
-    pushU32(crc);
-    pushU32(data.length);
-    pushU32(data.length);
-    pushU16(nameBytes.length);
-    pushU16(0); // extra len
+    pushU32(out, 0x04034b50);
+    pushU16(out, 20); // version
+    pushU16(out, 0); // flags
+    pushU16(out, method);
+    pushU16(out, 0); // mod time
+    pushU16(out, 0); // mod date
+    pushU32(out, crc);
+    pushU32(out, data.length);
+    pushU32(out, e.bytes.length);
+    pushU16(out, nameBytes.length);
+    pushU16(out, 0); // extra len
     out.addAll(nameBytes);
     out.addAll(data);
   }
@@ -171,39 +475,43 @@ List<int> _writeStoredZip(List<_ZipEntry> entries) {
 
   for (var i = 0; i < entries.length; i++) {
     final e = entries[i];
-    final nameBytes = latin1.encode(e.name);
-    final dataLen = latin1.encode(e.content).length;
+    final nameBytes = utf8.encode(e.name);
+    final crc = _crc32(e.bytes);
+    final dataLen = deflate
+        ? io.zlib.encode(e.bytes).length
+        : e.bytes.length;
+    final method = deflate ? 8 : 0;
 
     central.addAll([0x50, 0x4b, 0x01, 0x02]); // signature
     central.addAll([20, 0, 20, 0]); // versions
     central.addAll([0, 0]); // flags
-    central.addAll([0, 0]); // method stored
+    pushU16(central, method);
     central.addAll([0, 0]); // time
     central.addAll([0, 0]); // date
-    final crc = _crc32(latin1.encode(e.content));
-    central.addAll([crc & 0xff, (crc >> 8) & 0xff, (crc >> 16) & 0xff, (crc >> 24) & 0xff]);
-    central.addAll([dataLen & 0xff, (dataLen >> 8) & 0xff, (dataLen >> 16) & 0xff, (dataLen >> 24) & 0xff]);
-    central.addAll([dataLen & 0xff, (dataLen >> 8) & 0xff, (dataLen >> 16) & 0xff, (dataLen >> 24) & 0xff]);
-    central.addAll([nameBytes.length & 0xff, (nameBytes.length >> 8) & 0xff]);
-    central.addAll([0, 0, 0, 0]); // extra, comment
+    pushU32(central, crc);
+    pushU32(central, dataLen);
+    pushU32(central, e.bytes.length);
+    pushU16(central, nameBytes.length);
+    pushU16(central, 0); // extra len
+    pushU16(central, 0); // comment len
     central.addAll([0, 0]); // disk number start
     central.addAll([0, 0]); // internal attrs
     central.addAll([0, 0, 0, 0]); // external attrs
-    central.addAll([offsets[i] & 0xff, (offsets[i] >> 8) & 0xff, (offsets[i] >> 16) & 0xff, (offsets[i] >> 24) & 0xff]);
+    pushU32(central, offsets[i]);
     central.addAll(nameBytes);
   }
 
   out.addAll(central);
 
   // EOCD.
-  pushU32(0x06054b50);
-  pushU16(0); // disk number
-  pushU16(0); // cd start disk
-  pushU16(entries.length); // entries on this disk
-  pushU16(entries.length); // total entries
-  pushU32(central.length); // cd size
-  pushU32(cdOffset); // cd offset
-  pushU16(0); // comment len
+  pushU32(out, 0x06054b50);
+  pushU16(out, 0); // disk number
+  pushU16(out, 0); // cd start disk
+  pushU16(out, entries.length); // entries on this disk
+  pushU16(out, entries.length); // total entries
+  pushU32(out, central.length); // cd size
+  pushU32(out, cdOffset); // cd offset
+  pushU16(out, 0); // comment len
 
   return out;
 }

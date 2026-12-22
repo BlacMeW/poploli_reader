@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show KeyEvent, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:provider/provider.dart';
 
 import '../app.dart';
@@ -35,7 +36,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
     _ensureChapterTranslations();
     // Watch for async parsing completion and chapter changes.
-    WidgetsBinding.instance.addPostFrameCallback((_) => _ensureChapterTranslations());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _ensureChapterTranslations(),
+    );
   }
 
   @override
@@ -76,6 +79,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _scrollToTop();
   }
 
+  /// Handles chapter-level keyboard shortcuts. Returns true when the key was
+  /// consumed so the [Focus] wrapper can stop propagation.
+  bool _handleChapterKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    final pressed = event.logicalKey;
+    bool isNext =
+        pressed == LogicalKeyboardKey.arrowRight ||
+        pressed == LogicalKeyboardKey.arrowDown ||
+        pressed == LogicalKeyboardKey.space ||
+        pressed == LogicalKeyboardKey.pageDown;
+    bool isPrev =
+        pressed == LogicalKeyboardKey.arrowLeft ||
+        pressed == LogicalKeyboardKey.arrowUp ||
+        pressed == LogicalKeyboardKey.pageUp;
+    if (!isNext && !isPrev) return false;
+
+    final state = context.read<AppState>();
+    final parsed = state.parsedBook;
+    if (parsed == null || parsed.chapters.isEmpty) return true;
+    final index = state.currentChapterIndex;
+    if (isNext && index < parsed.chapters.length - 1) {
+      _goToChapter(index + 1);
+    } else if (isPrev && index > 0) {
+      _goToChapter(index - 1);
+    }
+    return true;
+  }
+
   // --------------------------------------------------------------- actions ---
 
   Future<void> _translateParagraph(String id, String text) async {
@@ -92,7 +123,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       await state.translateParagraph(id, text);
     } on LlmException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
       }
     } catch (_) {
       // Error is surfaced inline via state.errorFor(id).
@@ -118,7 +150,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       await state.translateChapter(parsed, index, ids, texts);
     } on LlmException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
       }
     } catch (_) {
       // Errors surface inline per paragraph.
@@ -146,10 +179,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
       });
       try {
         final result = await context.read<AppState>().llm.askAboutPassage(
-              config: context.read<AppState>().llmConfig,
-              passage: passage,
-              question: question,
-            );
+          config: context.read<AppState>().llmConfig,
+          passage: passage,
+          question: question,
+        );
         setDialogState(() {
           asking = false;
           answer = result;
@@ -209,7 +242,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
                     decoration: BoxDecoration(
                       color: colors.primary.withValues(alpha: 0.08),
-                      borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+                      borderRadius: const BorderRadius.horizontal(
+                        right: Radius.circular(8),
+                      ),
                       border: Border(
                         left: BorderSide(color: colors.primary, width: 3),
                       ),
@@ -235,7 +270,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ),
                       isDense: true,
                     ),
-                    onSubmitted: (q) => q.trim().isEmpty ? null : ask(setDialogState),
+                    onSubmitted: (q) =>
+                        q.trim().isEmpty ? null : ask(setDialogState),
                   ),
                   if (asking)
                     const Padding(
@@ -271,12 +307,19 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(Icons.error_outline, size: 16, color: colors.error),
+                          Icon(
+                            Icons.error_outline,
+                            size: 16,
+                            color: colors.error,
+                          ),
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
                               error!,
-                              style: TextStyle(color: colors.error, fontSize: 13),
+                              style: TextStyle(
+                                color: colors.error,
+                                fontSize: 13,
+                              ),
                             ),
                           ),
                         ],
@@ -287,7 +330,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
             ),
             actions: [
               TextButton(
-                onPressed: asking ? null : () => Navigator.of(dialogContext).pop(),
+                onPressed: asking
+                    ? null
+                    : () => Navigator.of(dialogContext).pop(),
                 child: const Text('Close'),
               ),
               FilledButton.icon(
@@ -311,9 +356,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
         action: SnackBarAction(
           label: 'Settings',
           onPressed: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const SettingsScreen()),
-            );
+            Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
           },
         ),
       ),
@@ -343,7 +388,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       Text('Contents', style: texts.titleLarge),
                       const SizedBox(width: 10),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 3,
+                        ),
                         decoration: BoxDecoration(
                           color: colors.primaryContainer.withValues(alpha: 0.4),
                           borderRadius: BorderRadius.circular(999),
@@ -370,7 +418,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       final isCurrent = i == state.currentChapterIndex;
                       return ListTile(
                         selected: isCurrent,
-                        selectedTileColor: colors.primaryContainer.withValues(alpha: 0.4),
+                        selectedTileColor: colors.primaryContainer.withValues(
+                          alpha: 0.4,
+                        ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
                         ),
@@ -389,14 +439,18 @@ class _ReaderScreenState extends State<ReaderScreen> {
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
-                              color: isCurrent ? colors.onPrimary : colors.onSurfaceVariant,
+                              color: isCurrent
+                                  ? colors.onPrimary
+                                  : colors.onSurfaceVariant,
                             ),
                           ),
                         ),
                         title: Text(
                           parsed.chapters[i].title,
                           style: TextStyle(
-                            fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                            fontWeight: isCurrent
+                                ? FontWeight.w700
+                                : FontWeight.w500,
                           ),
                         ),
                         subtitle: Text(
@@ -437,11 +491,16 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
         if (state.currentBook?.id != widget.book.id) {
           // Book was switched underneath us; (re)open it.
-          WidgetsBinding.instance.addPostFrameCallback((_) => state.openBook(widget.book));
-          return const Scaffold(body: Center(child: CircularProgressIndicator()));
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => state.openBook(widget.book),
+          );
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
         }
 
-        if (state.parsing || (state.parsedBook == null && state.parseError == null)) {
+        if (state.parsing ||
+            (state.parsedBook == null && state.parseError == null)) {
           final colors = context.colors;
           return Scaffold(
             appBar: AppBar(title: Text(widget.book.title)),
@@ -499,7 +558,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ),
                     ),
                     const SizedBox(height: 16),
-                    Text('Could not open this book', style: context.texts.titleMedium),
+                    Text(
+                      'Could not open this book',
+                      style: context.texts.titleMedium,
+                    ),
                     const SizedBox(height: 8),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 360),
@@ -517,107 +579,124 @@ class _ReaderScreenState extends State<ReaderScreen> {
         }
 
         final parsed = state.parsedBook!;
-        final index = state.currentChapterIndex.clamp(0, parsed.chapters.length - 1);
+        final index = state.currentChapterIndex.clamp(
+          0,
+          parsed.chapters.length - 1,
+        );
         final chapter = parsed.chapters[index];
-        final fontFamily =
-            state.fontFamily == 'serif' ? FontFamily.serif : FontFamily.sans;
+        final fontFamily = state.fontFamily == 'serif'
+            ? FontFamily.serif
+            : FontFamily.sans;
 
-        return Scaffold(
-          appBar: AppBar(
-            title: Text(chapter.title, overflow: TextOverflow.ellipsis),
-            actions: [
-              IconButton(
-                tooltip: 'Auto-translate chapter',
-                icon: const Icon(Icons.translate_rounded),
-                onPressed: _translateChapter,
-              ),
-              IconButton(
-                tooltip: 'Reader settings',
-                icon: const Icon(Icons.text_fields_rounded),
-                onPressed: _showReaderControls,
-              ),
-              IconButton(
-                tooltip: 'Table of contents',
-                icon: const Icon(Icons.list_rounded),
-                onPressed: _showTableOfContents,
-              ),
-            ],
-          ),
-          bottomNavigationBar: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  TextButton.icon(
-                    onPressed: index > 0
-                        ? () {
-                            state.previousChapter();
-                            _ensureChapterTranslations();
-                            _scrollToTop();
-                          }
-                        : null,
-                    icon: const Icon(Icons.chevron_left_rounded),
-                    label: const Text('Previous'),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: context.colors.surfaceContainerHighest.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: AppColors.hairline),
+        return Focus(
+          autofocus: true,
+          onKeyEvent: (node, event) => _handleChapterKey(event)
+              ? KeyEventResult.handled
+              : KeyEventResult.ignored,
+          child: Scaffold(
+            appBar: AppBar(
+              title: Text(chapter.title, overflow: TextOverflow.ellipsis),
+              actions: [
+                IconButton(
+                  tooltip: 'Auto-translate chapter',
+                  icon: const Icon(Icons.translate_rounded),
+                  onPressed: _translateChapter,
+                ),
+                IconButton(
+                  tooltip: 'Reader settings',
+                  icon: const Icon(Icons.text_fields_rounded),
+                  onPressed: _showReaderControls,
+                ),
+                IconButton(
+                  tooltip: 'Table of contents',
+                  icon: const Icon(Icons.list_rounded),
+                  onPressed: _showTableOfContents,
+                ),
+              ],
+            ),
+            bottomNavigationBar: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    TextButton.icon(
+                      onPressed: index > 0
+                          ? () {
+                              state.previousChapter();
+                              _ensureChapterTranslations();
+                              _scrollToTop();
+                            }
+                          : null,
+                      icon: const Icon(Icons.chevron_left_rounded),
+                      label: const Text('Previous'),
                     ),
-                    child: Text(
-                      '${index + 1} / ${parsed.chapters.length}',
-                      style: context.texts.labelMedium,
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.colors.surfaceContainerHighest
+                            .withValues(alpha: 0.6),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: AppColors.hairline),
+                      ),
+                      child: Text(
+                        '${index + 1} / ${parsed.chapters.length}',
+                        style: context.texts.labelMedium,
+                      ),
                     ),
-                  ),
-                  TextButton.icon(
-                    onPressed: index < parsed.chapters.length - 1
-                        ? () {
-                            state.nextChapter();
-                            _ensureChapterTranslations();
-                            _scrollToTop();
-                          }
-                        : null,
-                    label: const Text('Next'),
-                    icon: const Icon(Icons.chevron_right_rounded),
-                  ),
-                ],
+                    TextButton.icon(
+                      onPressed: index < parsed.chapters.length - 1
+                          ? () {
+                              state.nextChapter();
+                              _ensureChapterTranslations();
+                              _scrollToTop();
+                            }
+                          : null,
+                      label: const Text('Next'),
+                      icon: const Icon(Icons.chevron_right_rounded),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-          body: ListView.builder(
-            controller: _scrollController,
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-            itemCount: chapter.paragraphs.length + 1,
-            itemBuilder: (context, i) {
-              if (i == chapter.paragraphs.length) {
-                return _ChapterEndNav(
-                  hasNext: index < parsed.chapters.length - 1,
-                  hasPrev: index > 0,
-                  onNext: () {
-                    state.nextChapter();
-                    _ensureChapterTranslations();
-                    _scrollToTop();
-                  },
-                  onPrev: () {
-                    state.previousChapter();
-                    _ensureChapterTranslations();
-                    _scrollToTop();
-                  },
+            body: ListView.builder(
+              controller: _scrollController,
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+              itemCount: chapter.paragraphs.length + 1,
+              itemBuilder: (context, i) {
+                if (i == chapter.paragraphs.length) {
+                  return _ChapterEndNav(
+                    hasNext: index < parsed.chapters.length - 1,
+                    hasPrev: index > 0,
+                    onNext: () {
+                      state.nextChapter();
+                      _ensureChapterTranslations();
+                      _scrollToTop();
+                    },
+                    onPrev: () {
+                      state.previousChapter();
+                      _ensureChapterTranslations();
+                      _scrollToTop();
+                    },
+                  );
+                }
+                return _ParagraphView(
+                  paragraphId: 'p-$i',
+                  text: chapter.paragraphs[i],
+                  fontSize: state.fontSize,
+                  lineHeight: state.lineHeight,
+                  fontFamily: fontFamily,
+                  onTranslate: _translateParagraph,
+                  onAskAi: _askAi,
                 );
-              }
-              return _ParagraphView(
-                paragraphId: 'p-$i',
-                text: chapter.paragraphs[i],
-                fontSize: state.fontSize,
-                lineHeight: state.lineHeight,
-                fontFamily: fontFamily,
-                onTranslate: _translateParagraph,
-                onAskAi: _askAi,
-              );
-            },
+              },
+            ),
           ),
         );
       },
@@ -747,14 +826,20 @@ class _ParagraphView extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: scheme.primaryContainer.withValues(alpha: 0.35),
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: scheme.primary.withValues(alpha: 0.3)),
+                  border: Border.all(
+                    color: scheme.primary.withValues(alpha: 0.3),
+                  ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
-                        Icon(Icons.translate_rounded, size: 14, color: scheme.primary),
+                        Icon(
+                          Icons.translate_rounded,
+                          size: 14,
+                          color: scheme.primary,
+                        ),
                         const SizedBox(width: 6),
                         Text(
                           state.llmConfig.targetLanguageName,
@@ -769,7 +854,10 @@ class _ParagraphView extends StatelessWidget {
                     const SizedBox(height: 6),
                     SelectableText(
                       result.translation,
-                      style: TextStyle(fontSize: fontSize * 0.95, height: lineHeight),
+                      style: TextStyle(
+                        fontSize: fontSize * 0.95,
+                        height: lineHeight,
+                      ),
                     ),
                     if (showNotes &&
                         result.note != null &&
@@ -778,7 +866,9 @@ class _ParagraphView extends StatelessWidget {
                       Container(
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
-                          color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                          color: scheme.surfaceContainerHighest.withValues(
+                            alpha: 0.5,
+                          ),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Row(
@@ -817,37 +907,36 @@ class _ReaderControlsSheet extends StatelessWidget {
     final texts = context.texts;
 
     Widget valueChip(String label) => Container(
-          width: 56,
-          padding: const EdgeInsets.symmetric(vertical: 5),
-          decoration: BoxDecoration(
-            color: colors.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Text(
-            label,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: colors.onSurfaceVariant,
-            ),
-          ),
-        );
+      width: 56,
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        label,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+          color: colors.onSurfaceVariant,
+        ),
+      ),
+    );
 
     Widget sliderRow({
       required IconData icon,
       required Widget slider,
       required String chipLabel,
-    }) =>
-        Row(
-          children: [
-            Icon(icon, size: 20, color: colors.onSurfaceVariant),
-            const SizedBox(width: 12),
-            Expanded(child: slider),
-            const SizedBox(width: 12),
-            valueChip(chipLabel),
-          ],
-        );
+    }) => Row(
+      children: [
+        Icon(icon, size: 20, color: colors.onSurfaceVariant),
+        const SizedBox(width: 12),
+        Expanded(child: slider),
+        const SizedBox(width: 12),
+        valueChip(chipLabel),
+      ],
+    );
 
     return SafeArea(
       child: Padding(
@@ -887,7 +976,11 @@ class _ReaderControlsSheet extends StatelessWidget {
             const SizedBox(height: 10),
             Row(
               children: [
-                Icon(Icons.font_download_rounded, size: 20, color: colors.onSurfaceVariant),
+                Icon(
+                  Icons.font_download_rounded,
+                  size: 20,
+                  color: colors.onSurfaceVariant,
+                ),
                 const SizedBox(width: 12),
                 Text('Font', style: texts.labelLarge),
                 const SizedBox(width: 20),
@@ -901,11 +994,17 @@ class _ReaderControlsSheet extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                   fillColor: colors.primary.withValues(alpha: 0.18),
                   selectedColor: colors.primary,
-                  constraints: const BoxConstraints(minHeight: 38, minWidth: 44),
+                  constraints: const BoxConstraints(
+                    minHeight: 38,
+                    minWidth: 44,
+                  ),
                   children: const [
                     Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Serif', style: TextStyle(fontFamily: 'serif')),
+                      child: Text(
+                        'Serif',
+                        style: TextStyle(fontFamily: 'serif'),
+                      ),
                     ),
                     Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),

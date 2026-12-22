@@ -84,7 +84,14 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       _parsedBook = await BookParser.parse(book.filePath);
-      _currentChapterIndex = 0;
+      final chapters = _parsedBook!.chapters;
+      // Restore the last-read chapter from the persisted progress (0..1).
+      _currentChapterIndex = chapters.isEmpty
+          ? 0
+          : (book.lastReadProgress * chapters.length).floor().clamp(
+              0,
+              chapters.length - 1,
+            );
     } catch (e) {
       _parseError = e.toString();
       _parsedBook = null;
@@ -94,6 +101,17 @@ class AppState extends ChangeNotifier {
   }
 
   void closeBook() {
+    // Persist the current position before dropping the parsed book.
+    final book = _currentBook;
+    final parsed = _parsedBook;
+    if (book != null && parsed != null) {
+      updateProgress(
+        book.id,
+        parsed.chapters.isEmpty
+            ? 0
+            : _currentChapterIndex / parsed.chapters.length,
+      );
+    }
     _currentBook = null;
     _parsedBook = null;
     _parseError = null;
@@ -107,7 +125,10 @@ class AppState extends ChangeNotifier {
     _currentChapterIndex = index;
     final b = _currentBook;
     if (b != null) {
-      updateProgress(b.id, book.chapters.isEmpty ? 0 : index / book.chapters.length);
+      updateProgress(
+        b.id,
+        book.chapters.isEmpty ? 0 : index / book.chapters.length,
+      );
     }
     notifyListeners();
   }
@@ -227,7 +248,10 @@ class AppState extends ChangeNotifier {
   String? errorFor(String paragraphId) => _paragraphErrors[paragraphId];
 
   /// Translate one paragraph. Returns the result or throws [LlmException].
-  Future<TranslationResult> translateParagraph(String paragraphId, String text) async {
+  Future<TranslationResult> translateParagraph(
+    String paragraphId,
+    String text,
+  ) async {
     _loadingParagraphs.add(paragraphId);
     _paragraphErrors.remove(paragraphId);
     notifyListeners();
@@ -239,7 +263,9 @@ class AppState extends ChangeNotifier {
       );
       final result = results[paragraphId];
       if (result == null) {
-        throw const LlmException('The AI did not return a translation for this paragraph.');
+        throw const LlmException(
+          'The AI did not return a translation for this paragraph.',
+        );
       }
       _chapterTranslations[paragraphId] = result;
       await _cacheChapter();
@@ -266,7 +292,8 @@ class AppState extends ChangeNotifier {
     // Only translate what we don't already have.
     final pending = <String, String>{};
     for (final id in paragraphIds) {
-      if (!_chapterTranslations.containsKey(id) && !_loadingParagraphs.contains(id)) {
+      if (!_chapterTranslations.containsKey(id) &&
+          !_loadingParagraphs.contains(id)) {
         final text = texts[id];
         if (text != null && text.trim().isNotEmpty) pending[id] = text;
       }
@@ -320,11 +347,19 @@ class AppState extends ChangeNotifier {
   Future<void> _cacheChapterFor(ParsedBook book, String chapterId) async {
     final b = _currentBook;
     if (b == null) return;
-    await repo.saveCachedTranslations(b.id, chapterId, _llmConfig, _chapterTranslations);
+    await repo.saveCachedTranslations(
+      b.id,
+      chapterId,
+      _llmConfig,
+      _chapterTranslations,
+    );
   }
 
   /// Load a book: parse + restore cached translations for current chapter.
-  Future<void> loadChapterTranslations(ParsedBook book, int chapterIndex) async {
+  Future<void> loadChapterTranslations(
+    ParsedBook book,
+    int chapterIndex,
+  ) async {
     final b = _currentBook;
     if (b == null) return;
     _chapterTranslations = {};

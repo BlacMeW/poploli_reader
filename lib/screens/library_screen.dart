@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -12,15 +14,33 @@ import '../screens/settings_screen.dart';
 class LibraryScreen extends StatelessWidget {
   const LibraryScreen({super.key});
 
+  static String? _initialDirectory() {
+    try {
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) return home;
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> _importBook(BuildContext context, AppState state) async {
     FilePickerResult? result;
     try {
       result = await FilePicker.platform.pickFiles(
         type: FileType.any,
         allowMultiple: false,
+        // Work around a file_picker 8.x macOS bug: when initialDirectory is
+        // null/empty the plugin sets NSOpenPanel.directoryURL to an invalid
+        // relative URL and the dialog fails to open silently. Passing a valid
+        // absolute path avoids that code path.
+        initialDirectory: _initialDirectory(),
       );
-    } catch (_) {
-      // Unsupported platform (e.g. web): ignore.
+    } catch (e) {
+      // Surface any picker failure (plugin error, unsupported platform, etc.)
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('File picker error: $e')),
+        );
+      }
       return;
     }
     final path = result?.files.single.path;
