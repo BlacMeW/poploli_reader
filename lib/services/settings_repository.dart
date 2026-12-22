@@ -18,6 +18,7 @@ class SettingsRepository {
   static const _kFontFamily = 'poploli.reader.fontFamily';
   static const _kReadTheme = 'poploli.reader.theme'; // 'light' | 'dark' | 'sepia'
   static const _kMargins = 'poploli.reader.margins';
+  static const _kPageView = 'poploli.reader.pageView'; // 'single' | 'double'
   static const String _cachePrefix = 'poploli.cache.';
 
   SharedPreferences? _prefs;
@@ -130,6 +131,12 @@ class SettingsRepository {
 
   Future<void> saveReadTheme(String value) async =>
       (await _ensure()).setString(_kReadTheme, value);
+
+  Future<String> loadPageView() async =>
+      (await _ensure()).getString(_kPageView) ?? 'single';
+
+  Future<void> savePageView(String value) async =>
+      (await _ensure()).setString(_kPageView, value);
 
   Future<double> loadMargins() async =>
       (await _ensure()).getDouble(_kMargins) ?? 20.0;

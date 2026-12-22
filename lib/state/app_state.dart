@@ -283,6 +283,9 @@ class AppState extends ChangeNotifier {
   double _margins = 20.0;
   double get margins => _margins;
 
+  String _pageView = 'single';
+  String get pageView => _pageView;
+
   Future<void> loadReaderPrefs() async {
     _autoTranslate = await repo.loadAutoTranslate();
     _showNotes = await repo.loadShowNotes();
@@ -291,6 +294,7 @@ class AppState extends ChangeNotifier {
     _fontFamily = await repo.loadFontFamily();
     _readTheme = await repo.loadReadTheme();
     _margins = await repo.loadMargins();
+    _pageView = await repo.loadPageView();
     notifyListeners();
   }
 
@@ -333,6 +337,12 @@ class AppState extends ChangeNotifier {
   Future<void> setMargins(double v) async {
     _margins = v;
     await repo.saveMargins(v);
+    notifyListeners();
+  }
+
+  Future<void> setPageView(String v) async {
+    _pageView = v;
+    await repo.savePageView(v);
     notifyListeners();
   }
 

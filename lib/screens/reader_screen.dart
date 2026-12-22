@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show KeyEvent, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show KeyEvent, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:provider/provider.dart';
 
 import '../app.dart';
@@ -14,8 +15,10 @@ import 'settings_screen.dart';
 ThemeData _sepiaReaderTheme(ThemeData base) {
   const seed = Color(0xFF8A6F4E);
   const paper = Color(0xFFF4ECD8);
-  final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.light)
-      .copyWith(surface: paper, onSurface: const Color(0xFF5B4636));
+  final scheme = ColorScheme.fromSeed(
+    seedColor: seed,
+    brightness: Brightness.light,
+  ).copyWith(surface: paper, onSurface: const Color(0xFF5B4636));
   return base.copyWith(
     colorScheme: scheme,
     scaffoldBackgroundColor: paper,
@@ -66,6 +69,9 @@ class ReaderScreen extends StatefulWidget {
 
 class _ReaderScreenState extends State<ReaderScreen> {
   final ScrollController _scrollController = ScrollController();
+  // A ScrollController can only be attached to one scrollable, so the
+  // right column of a two-page spread gets its own controller.
+  final ScrollController _rightScrollController = ScrollController();
 
   // True once the initial openBook() has produced a parsed book so we can
   // restore cached translations for chapter 0.
@@ -76,6 +82,16 @@ class _ReaderScreenState extends State<ReaderScreen> {
   // overall reading-progress bar under the app bar.
   double _scrollFraction = 0.0;
 
+  // Paginated reading: the current chapter is chunked into pages of
+  // paragraph indices (absolute ids, so translation keys still work).
+  int _pageIndex = 0;
+  List<List<int>> _chapterPages = [];
+
+  // Signature of the settings that affect pagination. When it changes we
+  // reset scroll to the top of the (possibly new) page so the change is
+  // immediately visible.
+  String _lastChunkKey = '';
+
   @override
   void initState() {
     super.initState();
@@ -84,6 +100,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
       state.openBook(widget.book);
     }
     _ensureChapterTranslations();
+    _rebuildChapterPages();
     _scrollController.addListener(_onScroll);
     // Watch for async parsing completion and chapter changes.
     WidgetsBinding.instance.addPostFrameCallback(
@@ -91,7 +108,68 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  /// Heuristic: how many paragraphs fit on a single page at the current
+  /// font size, line height and margins. Roughly continuous: bigger
+  /// font/line-height ⇒ fewer paragraphs per page. Every settings change
+  /// must shift pagination, otherwise users perceive sliders as broken.
+  int _paragraphsPerPage() {
+    final s = context.read<AppState>();
+    // Estimate how many paragraphs fit vertically; a "paragraph unit"
+    // is ~1.4 display lines. Line box height grows with font & spacing.
+    final per = (600 / (s.fontSize * s.lineHeight * 1.4)).floor();
+    return per.clamp(2, 10);
+  }
+
+  void _rebuildChapterPages() {
+    final parsed = context.read<AppState>().parsedBook;
+    if (parsed == null) {
+      _chapterPages = [];
+      return;
+    }
+    final index = context.read<AppState>().currentChapterIndex;
+    if (index < 0 || index >= parsed.chapters.length) {
+      _chapterPages = [];
+      return;
+    }
+    final paragraphs = parsed.chapters[index].paragraphs;
+    final per = _paragraphsPerPage();
+    // In double-page mode a unit is a spread holding TWO pages, so each
+    // page keeps the same content density as a single-mode page and the
+    // spread visibly reads like two physical book pages side by side.
+    final chunk = context.read<AppState>().pageView == 'double' ? per * 2 : per;
+    final pages = <List<int>>[];
+    // Advance by the full chunk so consecutive pages NEVER overlap.
+    // (Advancing by `per` while filling `per * 2` caused the left and
+    // right columns of a spread to duplicate paragraphs.)
+    for (int i = 0; i < paragraphs.length; i += chunk) {
+      final end = (i + chunk).clamp(0, paragraphs.length);
+      pages.add(List<int>.generate(end - i, (k) => i + k));
+    }
+    _chapterPages = pages;
+    // Re-chunking (e.g. after a font-size change shrinks the page count)
+    // can leave [_pageIndex] out of range; clamp it so keyboard nav and
+    // the progress bar stay consistent.
+    if (_chapterPages.isEmpty) {
+      _pageIndex = 0;
+    } else {
+      _pageIndex = _pageIndex.clamp(0, _chapterPages.length - 1);
+    }
+  }
+
+  /// Number of navigable units in the current chapter: one per page in
+  /// single mode, one per two-page spread in double mode. [_pageIndex]
+  /// addresses this unit (spread index when in double mode).
+  int _unitCount() {
+    final pages = _chapterPages.length;
+    if (pages == 0) return 0;
+    if (context.read<AppState>().pageView == 'double') {
+      return (pages + 1) ~/ 2;
+    }
+    return pages;
+  }
+
   void _onScroll() {
+    if (!_scrollController.hasClients) return;
     final position = _scrollController.position;
     final max = position.maxScrollExtent;
     final fraction = max <= 0 ? 0.0 : position.pixels / max;
@@ -104,6 +182,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   @override
   void dispose() {
     _scrollController.dispose();
+    _rightScrollController.dispose();
     super.dispose();
   }
 
@@ -124,12 +203,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   void _scrollToTop() {
     setState(() => _scrollFraction = 0.0);
-    if (_scrollController.hasClients) {
-      _scrollController.animateTo(
-        0,
-        duration: const Duration(milliseconds: 250),
-        curve: Curves.easeOut,
-      );
+    for (final controller in [_scrollController, _rightScrollController]) {
+      if (controller.hasClients) {
+        controller.jumpTo(0);
+      }
     }
   }
 
@@ -137,6 +214,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final state = context.read<AppState>();
     state.goToChapter(index);
     _ensureChapterTranslations();
+    setState(() {
+      _pageIndex = 0;
+      _rebuildChapterPages();
+    });
     _scrollToTop();
   }
 
@@ -160,6 +241,24 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final parsed = state.parsedBook;
     if (parsed == null || parsed.chapters.isEmpty) return true;
     final index = state.currentChapterIndex;
+
+    // Paginated mode: move within the chapter first; at the chapter
+    // boundary fall through to chapter navigation. [_pageIndex] counts
+    // pages (single) or spreads (double), matching [_unitCount].
+    final units = _unitCount();
+    if (units > 1) {
+      if (isNext && _pageIndex < units - 1) {
+        setState(() => _pageIndex++);
+        _scrollToTop();
+        return true;
+      }
+      if (isPrev && _pageIndex > 0) {
+        setState(() => _pageIndex--);
+        _scrollToTop();
+        return true;
+      }
+    }
+
     if (isNext && index < parsed.chapters.length - 1) {
       _goToChapter(index + 1);
     } else if (isPrev && index > 0) {
@@ -649,143 +748,264 @@ class _ReaderScreenState extends State<ReaderScreen> {
             ? FontFamily.serif
             : FontFamily.sans;
 
+        // Re-chunk the chapter whenever it (or the page size) changes and
+        // clamp the current page so settings changes can't go out of range.
+        _rebuildChapterPages();
+        final unitCount = _unitCount();
+        final page = unitCount == 0 ? 0 : _pageIndex.clamp(0, unitCount - 1);
+
+        // If a setting that affects pagination changed, jump to the top of
+        // the (new) current page after layout so the effect is visible.
+        final chunkKey =
+            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}';
+        if (chunkKey != _lastChunkKey) {
+          final isFirst = _lastChunkKey.isEmpty;
+          _lastChunkKey = chunkKey;
+          if (!isFirst) {
+            WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToTop());
+          }
+        }
+        // Double mode whenever "Two" is selected — no silent downgrade.
+        // Narrow windows and single-page chapters used to fall back to a
+        // single-column render, which made the layout toggle look broken.
+        final bool doubleMode = state.pageView == 'double';
+
         return Theme(
           data: _readThemeOf(context, state.readTheme),
           child: Focus(
-          autofocus: true,
-          onKeyEvent: (node, event) => _handleChapterKey(event)
-              ? KeyEventResult.handled
-              : KeyEventResult.ignored,
-          child: Scaffold(
-            appBar: AppBar(
-              bottom: PreferredSize(
-                // Overall book progress: completed chapters + this
-                // chapter's scroll fraction. Hidden at rest (chapter 0,
-                // top of book) to avoid a stray line.
-                preferredSize: const Size.fromHeight(2),
-                child: Builder(
-                  builder: (context) {
-                    final progress = (index + _scrollFraction) /
-                        parsed.chapters.length;
-                    if (progress <= 0.001) return const SizedBox(height: 2);
-                    return LinearProgressIndicator(
-                      value: progress.clamp(0.0, 1.0),
-                      minHeight: 2,
-                      backgroundColor: Colors.transparent,
-                      valueColor: AlwaysStoppedAnimation(context.colors.primary),
-                    );
-                  },
-                ),
-              ),
-              title: Text(chapter.title, overflow: TextOverflow.ellipsis),
-              actions: [
-                IconButton(
-                  tooltip: 'Auto-translate chapter',
-                  icon: const Icon(Icons.translate_rounded),
-                  onPressed: _translateChapter,
-                ),
-                IconButton(
-                  tooltip: 'Reader settings',
-                  icon: const Icon(Icons.text_fields_rounded),
-                  onPressed: _showReaderControls,
-                ),
-                IconButton(
-                  tooltip: 'Table of contents',
-                  icon: const Icon(Icons.list_rounded),
-                  onPressed: _showTableOfContents,
-                ),
-              ],
-            ),
-            bottomNavigationBar: SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    TextButton.icon(
-                      onPressed: index > 0
-                          ? () {
-                              state.previousChapter();
-                              _ensureChapterTranslations();
-                              _scrollToTop();
-                            }
-                          : null,
-                      icon: const Icon(Icons.chevron_left_rounded),
-                      label: const Text('Previous'),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: context.colors.surfaceContainerHighest
-                            .withValues(alpha: 0.6),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: AppColors.hairline),
-                      ),
-                      child: Text(
-                        '${index + 1} / ${parsed.chapters.length}',
-                        style: context.texts.labelMedium,
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: index < parsed.chapters.length - 1
-                          ? () {
-                              state.nextChapter();
-                              _ensureChapterTranslations();
-                              _scrollToTop();
-                            }
-                          : null,
-                      label: const Text('Next'),
-                      icon: const Icon(Icons.chevron_right_rounded),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            body: Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 720),
-                child: ListView.builder(
-              controller: _scrollController,
-              padding: EdgeInsets.fromLTRB(state.margins, 16, state.margins, 24),
-              itemCount: chapter.paragraphs.length + 1,
-              itemBuilder: (context, i) {
-                if (i == chapter.paragraphs.length) {
-                  return _ChapterEndNav(
-                    hasNext: index < parsed.chapters.length - 1,
-                    hasPrev: index > 0,
-                    onNext: () {
-                      state.nextChapter();
-                      _ensureChapterTranslations();
-                      _scrollToTop();
+            autofocus: true,
+            onKeyEvent: (node, event) => _handleChapterKey(event)
+                ? KeyEventResult.handled
+                : KeyEventResult.ignored,
+            child: Scaffold(
+              appBar: AppBar(
+                bottom: PreferredSize(
+                  // Overall book progress: completed chapters + this
+                  // chapter's page position. Hidden at rest (chapter 0,
+                  // top of book) to avoid a stray line.
+                  preferredSize: const Size.fromHeight(2),
+                  child: Builder(
+                    builder: (context) {
+                      final progress = unitCount > 0
+                          ? (index +
+                                    ((page + _scrollFraction)
+                                            .clamp(0, unitCount)
+                                            .toDouble()) /
+                                        unitCount) /
+                                parsed.chapters.length
+                          : (index + _scrollFraction) / parsed.chapters.length;
+                      if (progress <= 0.001) return const SizedBox(height: 2);
+                      return LinearProgressIndicator(
+                        value: progress.clamp(0.0, 1.0),
+                        minHeight: 2,
+                        backgroundColor: Colors.transparent,
+                        valueColor: AlwaysStoppedAnimation(
+                          context.colors.primary,
+                        ),
+                      );
                     },
-                    onPrev: () {
-                      state.previousChapter();
-                      _ensureChapterTranslations();
-                      _scrollToTop();
+                  ),
+                ),
+                title: Text(chapter.title, overflow: TextOverflow.ellipsis),
+                actions: [
+                  IconButton(
+                    tooltip: 'Auto-translate chapter',
+                    icon: const Icon(Icons.translate_rounded),
+                    onPressed: _translateChapter,
+                  ),
+                  IconButton(
+                    tooltip: 'Reader settings',
+                    icon: const Icon(Icons.text_fields_rounded),
+                    onPressed: _showReaderControls,
+                  ),
+                  IconButton(
+                    tooltip: 'Table of contents',
+                    icon: const Icon(Icons.list_rounded),
+                    onPressed: _showTableOfContents,
+                  ),
+                ],
+              ),
+              bottomNavigationBar: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      TextButton.icon(
+                        onPressed: index > 0
+                            ? () => _goToChapter(index - 1)
+                            : null,
+                        icon: const Icon(Icons.chevron_left_rounded),
+                        label: const Text('Previous'),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: context.colors.surfaceContainerHighest
+                              .withValues(alpha: 0.6),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: AppColors.hairline),
+                        ),
+                        child: Text(
+                          unitCount > 1
+                              ? '${index + 1} / ${parsed.chapters.length} · p ${page + 1}/$unitCount'
+                              : '${index + 1} / ${parsed.chapters.length}',
+                          style: context.texts.labelMedium,
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: index < parsed.chapters.length - 1
+                            ? () => _goToChapter(index + 1)
+                            : null,
+                        label: const Text('Next'),
+                        icon: const Icon(Icons.chevron_right_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              body: Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: doubleMode ? 1040 : 720,
+                  ),
+                  child: Builder(
+                    builder: (context) {
+                      // Two-page spread whenever double mode is selected.
+                      final spread = doubleMode;
+
+                      // The pages addressed by the current unit ([page]):
+                      // one page in single/narrow mode, two in a spread.
+                      final leftList =
+                          _chapterPages[doubleMode ? 2 * page : page];
+                      final rightList =
+                          doubleMode && 2 * page + 1 < _chapterPages.length
+                          ? _chapterPages[2 * page + 1]
+                          : const <int>[];
+                      final isLastUnit = page == unitCount - 1;
+
+                      Widget paragraphAt(int i) => _ParagraphView(
+                        paragraphId: 'p-$i',
+                        text: chapter.paragraphs[i],
+                        fontSize: state.fontSize,
+                        lineHeight: state.lineHeight,
+                        fontFamily: fontFamily,
+                        onTranslate: _translateParagraph,
+                        onAskAi: _askAi,
+                      );
+
+                      Widget endNav() => _ChapterEndNav(
+                        hasNext: index < parsed.chapters.length - 1,
+                        hasPrev: index > 0,
+                        onNext: () => _goToChapter(index + 1),
+                        onPrev: () => _goToChapter(index - 1),
+                      );
+
+                      EdgeInsets pagePadding() => EdgeInsets.fromLTRB(
+                        state.margins,
+                        16,
+                        state.margins,
+                        24,
+                      );
+
+                      // One reading column: a page's paragraphs, with the
+                      // chapter-end nav appended after the final unit.
+                      Widget pageColumn(
+                        List<int> list,
+                        bool withEndNav, {
+                        ScrollController? controller,
+                      }) => ListView.builder(
+                        controller: controller ?? _scrollController,
+                        padding: pagePadding(),
+                        itemCount: list.length + (withEndNav ? 1 : 0),
+                        itemBuilder: (context, row) {
+                          if (withEndNav && row == list.length) {
+                            return endNav();
+                          }
+                          return paragraphAt(list[row]);
+                        },
+                      );
+
+                      if (!spread) {
+                        // Single mode (or double mode in a narrow window):
+                        // show the pages of this unit stacked vertically so
+                        // no content is skipped.
+                        if (rightList.isEmpty) {
+                          return pageColumn(leftList, isLastUnit);
+                        }
+                        final rows = leftList.length + rightList.length;
+                        return ListView.builder(
+                          controller: _scrollController,
+                          padding: pagePadding(),
+                          itemCount: rows + (isLastUnit ? 1 : 0),
+                          itemBuilder: (context, row) {
+                            if (isLastUnit && row == rows) {
+                              return endNav();
+                            }
+                            final list = row < leftList.length
+                                ? leftList
+                                : rightList;
+                            return paragraphAt(
+                              list[row < leftList.length
+                                  ? row
+                                  : row - leftList.length],
+                            );
+                          },
+                        );
+                      }
+
+                      // Two-page spread: each page reads top-to-bottom in
+                      // its own column, like a physical book. The columns
+                      // share one scroll controller so arrow keys / the
+                      // progress fraction stay consistent.
+                      return Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          state.margins,
+                          0,
+                          state.margins,
+                          0,
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(child: pageColumn(leftList, false)),
+                            const SizedBox(width: 24),
+                            Expanded(
+                              child: Stack(
+                                children: [
+                                  Positioned.fill(
+                                    child: pageColumn(
+                                      rightList,
+                                      false,
+                                      controller: _rightScrollController,
+                                    ),
+                                  ),
+                                  if (isLastUnit && rightList.isEmpty)
+                                    Align(
+                                      alignment: Alignment.topCenter,
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(top: 16),
+                                        child: endNav(),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
                     },
-                  );
-                }
-                return _ParagraphView(
-                  paragraphId: 'p-$i',
-                  text: chapter.paragraphs[i],
-                  fontSize: state.fontSize,
-                  lineHeight: state.lineHeight,
-                  fontFamily: fontFamily,
-                  onTranslate: _translateParagraph,
-                  onAskAi: _askAi,
-                );
-              },
+                  ),
                 ),
               ),
             ),
-          ),
           ),
         );
       },
@@ -1028,148 +1248,193 @@ class _ReaderControlsSheet extends StatelessWidget {
     );
 
     return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SheetHandle(),
-            const SizedBox(height: 10),
-            Text('Reading', style: texts.titleLarge),
-            const SizedBox(height: 18),
-            sliderRow(
-              icon: Icons.format_size_rounded,
-              slider: Slider(
-                value: state.fontSize.clamp(14, 28),
-                min: 14,
-                max: 28,
-                divisions: 14,
-                label: state.fontSize.toStringAsFixed(0),
-                onChanged: (v) => state.setFontSize(v),
-              ),
-              chipLabel: '${state.fontSize.toStringAsFixed(0)} pt',
-            ),
-            sliderRow(
-              icon: Icons.space_bar_rounded,
-              slider: Slider(
-                value: state.lineHeight.clamp(1.2, 2.2),
-                min: 1.2,
-                max: 2.2,
-                divisions: 10,
-                label: state.lineHeight.toStringAsFixed(1),
-                onChanged: (v) => state.setLineHeight(v),
-              ),
-              chipLabel: state.lineHeight.toStringAsFixed(1),
-            ),
-            sliderRow(
-              icon: Icons.border_outer_rounded,
-              slider: Slider(
-                value: state.margins.clamp(16, 64),
-                min: 16,
-                max: 64,
-                divisions: 12,
-                label: state.margins.toStringAsFixed(0),
-                onChanged: (v) => state.setMargins(v),
-              ),
-              chipLabel: state.margins.toStringAsFixed(0),
-            ),
-            const SizedBox(height: 10),
-            Row(
+      child: SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.7,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(
-                  Icons.font_download_rounded,
-                  size: 20,
-                  color: colors.onSurfaceVariant,
-                ),
-                const SizedBox(width: 12),
-                Text('Font', style: texts.labelLarge),
-                const SizedBox(width: 20),
-                ToggleButtons(
-                  isSelected: [
-                    state.fontFamily == 'serif',
-                    state.fontFamily == 'sans',
-                  ],
-                  onPressed: (i) =>
-                      state.setFontFamily(i == 0 ? 'serif' : 'sans'),
-                  borderRadius: BorderRadius.circular(10),
-                  fillColor: colors.primary.withValues(alpha: 0.18),
-                  selectedColor: colors.primary,
-                  constraints: const BoxConstraints(
-                    minHeight: 38,
-                    minWidth: 44,
+                const SheetHandle(),
+                const SizedBox(height: 10),
+                Text('Reading', style: texts.titleLarge),
+                const SizedBox(height: 18),
+                sliderRow(
+                  icon: Icons.format_size_rounded,
+                  slider: Slider(
+                    value: state.fontSize.clamp(14, 28),
+                    min: 14,
+                    max: 28,
+                    divisions: 14,
+                    label: state.fontSize.toStringAsFixed(0),
+                    onChanged: (v) => state.setFontSize(v),
                   ),
-                  children: const [
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text(
-                        'Serif',
-                        style: TextStyle(fontFamily: 'serif'),
+                  chipLabel: '${state.fontSize.toStringAsFixed(0)} pt',
+                ),
+                sliderRow(
+                  icon: Icons.space_bar_rounded,
+                  slider: Slider(
+                    value: state.lineHeight.clamp(1.2, 2.2),
+                    min: 1.2,
+                    max: 2.2,
+                    divisions: 10,
+                    label: state.lineHeight.toStringAsFixed(1),
+                    onChanged: (v) => state.setLineHeight(v),
+                  ),
+                  chipLabel: state.lineHeight.toStringAsFixed(1),
+                ),
+                sliderRow(
+                  icon: Icons.border_outer_rounded,
+                  slider: Slider(
+                    value: state.margins.clamp(16, 64),
+                    min: 16,
+                    max: 64,
+                    divisions: 12,
+                    label: state.margins.toStringAsFixed(0),
+                    onChanged: (v) => state.setMargins(v),
+                  ),
+                  chipLabel: state.margins.toStringAsFixed(0),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.font_download_rounded,
+                      size: 20,
+                      color: colors.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 12),
+                    Text('Font', style: texts.labelLarge),
+                    const SizedBox(width: 20),
+                    ToggleButtons(
+                      isSelected: [
+                        state.fontFamily == 'serif',
+                        state.fontFamily == 'sans',
+                      ],
+                      onPressed: (i) =>
+                          state.setFontFamily(i == 0 ? 'serif' : 'sans'),
+                      borderRadius: BorderRadius.circular(10),
+                      fillColor: colors.primary.withValues(alpha: 0.18),
+                      selectedColor: colors.primary,
+                      constraints: const BoxConstraints(
+                        minHeight: 38,
+                        minWidth: 44,
                       ),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Sans'),
+                      children: const [
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text(
+                            'Serif',
+                            style: TextStyle(fontFamily: 'serif'),
+                          ),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Sans'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Icon(
-                  Icons.palette_rounded,
-                  size: 20,
-                  color: colors.onSurfaceVariant,
-                ),
-                const SizedBox(width: 12),
-                Text('Theme', style: texts.labelLarge),
-                const SizedBox(width: 20),
-                ToggleButtons(
-                  isSelected: [
-                    state.readTheme == 'light',
-                    state.readTheme == 'dark',
-                    state.readTheme == 'sepia',
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.palette_rounded,
+                      size: 20,
+                      color: colors.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 12),
+                    Text('Theme', style: texts.labelLarge),
+                    const SizedBox(width: 20),
+                    ToggleButtons(
+                      isSelected: [
+                        state.readTheme == 'light',
+                        state.readTheme == 'dark',
+                        state.readTheme == 'sepia',
+                      ],
+                      onPressed: (i) =>
+                          state.setReadTheme(['light', 'dark', 'sepia'][i]),
+                      borderRadius: BorderRadius.circular(10),
+                      fillColor: colors.primary.withValues(alpha: 0.18),
+                      selectedColor: colors.primary,
+                      constraints: const BoxConstraints(
+                        minHeight: 38,
+                        minWidth: 44,
+                      ),
+                      children: const [
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Light'),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Dark'),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Sepia'),
+                        ),
+                      ],
+                    ),
                   ],
-                  onPressed: (i) =>
-                      state.setReadTheme(['light', 'dark', 'sepia'][i]),
-                  borderRadius: BorderRadius.circular(10),
-                  fillColor: colors.primary.withValues(alpha: 0.18),
-                  selectedColor: colors.primary,
-                  constraints: const BoxConstraints(
-                    minHeight: 38,
-                    minWidth: 44,
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.view_agenda_rounded,
+                      size: 20,
+                      color: colors.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 12),
+                    Text('Layout', style: texts.labelLarge),
+                    const SizedBox(width: 20),
+                    ToggleButtons(
+                      isSelected: [
+                        state.pageView == 'single',
+                        state.pageView == 'double',
+                      ],
+                      onPressed: (i) =>
+                          state.setPageView(i == 0 ? 'single' : 'double'),
+                      borderRadius: BorderRadius.circular(10),
+                      fillColor: colors.primary.withValues(alpha: 0.18),
+                      selectedColor: colors.primary,
+                      constraints: const BoxConstraints(
+                        minHeight: 38,
+                        minWidth: 44,
+                      ),
+                      children: const [
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Single'),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Two'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const Divider(height: 28),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Show AI notes'),
+                  subtitle: const Text(
+                    'Short grammar / word notes under translations',
+                    style: TextStyle(fontSize: 12.5),
                   ),
-                  children: const [
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Light'),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Dark'),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Sepia'),
-                    ),
-                  ],
+                  value: state.showNotes,
+                  onChanged: state.setShowNotes,
                 ),
               ],
             ),
-            const Divider(height: 28),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Show AI notes'),
-              subtitle: const Text(
-                'Short grammar / word notes under translations',
-                style: TextStyle(fontSize: 12.5),
-              ),
-              value: state.showNotes,
-              onChanged: state.setShowNotes,
-            ),
-          ],
+          ),
         ),
       ),
     );
