@@ -181,5 +181,74 @@ void main() {
       );
       expect(issues, isNot(contains(Issue.numberMismatch)));
     });
+
+    test('duplicated sentences are flagged', () {
+      final issues = validate(
+        source:
+            'Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early that year and people lit their fires.',
+        output:
+            'Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early that year and people lit their fires. Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early and the people lit fires again.',
+      );
+      expect(issues, contains(Issue.sentenceCountMismatch));
+    });
+  });
+
+  group('sentenceCountsMatch', () {
+    test('similar sentence counts match', () {
+      expect(
+        sentenceCountsMatch(
+          'The tower was completed in the year 1308. It took three years of work. Many workers died during the construction.',
+          'The tower was finished in 1308. It took three years of labour. Many workers died during the build.',
+        ),
+        isTrue,
+      );
+    });
+
+    test('pure drops are left to isTooShort', () {
+      // A long source of four sentences with only the first kept: the helper
+      // stays out of it because isTooShort already reports that defect.
+      expect(
+        sentenceCountsMatch(
+          'The tower rose for three long years while the workers hauled heavy stone up the scaffolding every summer. The old scaffolding creaked loudly whenever the autumn winds arrived. The master mason checked every joint before the plasterers came. It stood complete and shining in the year 1308.',
+          'The tower rose for three long years while the workers hauled heavy stone up the scaffolding every summer.',
+        ),
+        isTrue,
+      );
+    });
+
+    test('duplication is a mismatch', () {
+      expect(
+        sentenceCountsMatch(
+          'Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early that year and people lit their fires.',
+          'Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early that year and people lit their fires. Heavy rain filled the gutters overnight. The wind bent the old trees along the river road. Summer ended early and the people lit fires again.',
+        ),
+        isFalse,
+      );
+    });
+
+    test('sources with few real sentences are skipped', () {
+      expect(sentenceCountsMatch('One short sentence.', 'Five. Four. Three. Two. One.'), isTrue);
+    });
+
+    test('abbreviation-heavy sources are not miscounted', () {
+      // "J. C." style initials must not inflate the source sentence count.
+      expect(
+        sentenceCountsMatch(
+          'J. C. wrote the book. It was published in 1922. Later he revised it twice.',
+          'J. C. ရေးသားထားသော စာအုပ်ဖြစ်သည်။ ၁၉၂၂ ခုနှစ်တွင် ထုတ်ဝေခဲ့သည်။',
+        ),
+        isTrue,
+      );
+    });
+
+    test('mild divergence in both directions still matches', () {
+      expect(
+        sentenceCountsMatch(
+          'Rain fell all night. The streets flooded. Ferries stopped running. Children stayed home. The water began to rise.',
+          'Rain fell all night. The streets flooded. Ferries stopped.',
+        ),
+        isTrue,
+      );
+    });
   });
 }
