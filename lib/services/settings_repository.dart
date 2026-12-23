@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'glossary.dart';
+import 'style_rules.dart';
 
 /// Persists settings, library and translation cache via SharedPreferences.
 class SettingsRepository {
@@ -12,10 +13,8 @@ class SettingsRepository {
   static const _kLlmApiKey = 'poploli.llm.apiKey';
   static const _kLlmModel = 'poploli.llm.model';
   static const _kTargetLang = 'poploli.llm.targetLang';
-  static const _kChunkCharBudget = 'poploli.llm.chunkCharBudget';
-  static const _kChunkMaxParagraphs = 'poploli.llm.chunkMaxParagraphs';
-  static const _kNonFiction = 'poploli.llm.nonFiction';
   static const _kAutoTranslate = 'poploli.reader.autoTranslate';
+  static const _kSaveTranslations = 'poploli.reader.saveTranslations';
   static const _kShowNotes = 'poploli.reader.showNotes';
   static const _kFontSize = 'poploli.reader.fontSize';
   static const _kLineHeight = 'poploli.reader.lineHeight';
@@ -31,6 +30,8 @@ class SettingsRepository {
   static const _glossaryPrefix = 'poploli.glossary.';
   static const _notesPrefix = 'poploli.notes.';
   static const _flagsPrefix = 'poploli.flags.';
+  static const _kindPrefix = 'poploli.kind.';
+  static const _kTranslationStyle = 'poploli.translationStyle';
 
   static const String _cachePrefix = 'poploli.cache.';
 
@@ -85,6 +86,7 @@ class SettingsRepository {
       '$_glossaryPrefix$id',
       '$_notesPrefix$id',
       '$_flagsPrefix$id.',
+      '$_kindPrefix$id',
     ];
     final keys = prefs
         .getKeys()
@@ -104,9 +106,6 @@ class SettingsRepository {
       apiKey: prefs.getString(_kLlmApiKey) ?? '',
       model: prefs.getString(_kLlmModel) ?? 'gpt-4o-mini',
       targetLanguageName: prefs.getString(_kTargetLang) ?? 'Vietnamese',
-      chunkCharBudget: prefs.getInt(_kChunkCharBudget) ?? 4000,
-      chunkMaxParagraphs: prefs.getInt(_kChunkMaxParagraphs) ?? 4,
-      nonFiction: prefs.getBool(_kNonFiction) ?? false,
     );
   }
 
@@ -116,9 +115,6 @@ class SettingsRepository {
     await prefs.setString(_kLlmApiKey, config.apiKey);
     await prefs.setString(_kLlmModel, config.model);
     await prefs.setString(_kTargetLang, config.targetLanguageName);
-    await prefs.setInt(_kChunkCharBudget, config.chunkCharBudget);
-    await prefs.setInt(_kChunkMaxParagraphs, config.chunkMaxParagraphs);
-    await prefs.setBool(_kNonFiction, config.nonFiction);
   }
 
   // ------------------------------------------------- per-book translation ---
@@ -189,6 +185,21 @@ class SettingsRepository {
     }
   }
 
+  Future<BookKind> loadBookKind(String bookId) async =>
+      BookKind.values.asNameMap()[(await _ensure()).getString(
+        '$_kindPrefix$bookId',
+      )] ??
+      BookKind.fiction;
+
+  Future<void> saveBookKind(String bookId, BookKind kind) async =>
+      (await _ensure()).setString('$_kindPrefix$bookId', kind.name);
+
+  Future<TranslationStyle> loadTranslationStyle() async =>
+      TranslationStyle.decode((await _ensure()).getString(_kTranslationStyle));
+
+  Future<void> saveTranslationStyle(TranslationStyle style) async =>
+      (await _ensure()).setString(_kTranslationStyle, style.encode());
+
   // -------------------------------------------------------------- reader ---
 
   Future<bool> loadAutoTranslate() async =>
@@ -196,6 +207,12 @@ class SettingsRepository {
 
   Future<void> saveAutoTranslate(bool value) async =>
       (await _ensure()).setBool(_kAutoTranslate, value);
+
+  Future<bool> loadSaveTranslations() async =>
+      (await _ensure()).getBool(_kSaveTranslations) ?? true;
+
+  Future<void> saveSaveTranslations(bool value) async =>
+      (await _ensure()).setBool(_kSaveTranslations, value);
 
   Future<bool> loadShowNotes() async =>
       (await _ensure()).getBool(_kShowNotes) ?? true;
@@ -240,7 +257,7 @@ class SettingsRepository {
       (await _ensure()).setDouble(_kMargins, value);
 
   Future<String> loadBilingualMode() async =>
-      (await _ensure()).getString(_kBilingualMode) ?? 'off';
+      (await _ensure()).getString(_kBilingualMode) ?? 'interleaved';
 
   Future<void> saveBilingualMode(String value) async =>
       (await _ensure()).setString(_kBilingualMode, value);
@@ -248,27 +265,26 @@ class SettingsRepository {
   // --------------------------------------------------------------- cache ---
 
   /// Cache key is scoped per book + chapter + target language + model.
-  /// [glossarySig] is a short signature of the glossary contents; it is
-  /// appended when non-empty so that editing the glossary invalidates
-  /// cached translations that were produced with the old terms.
+  /// [variant] is a short signature of the glossary and the style; it is
+  /// appended when non-empty, so changing either starts a cache of its own.
   String cacheKey(
     String bookId,
     String chapterId,
     LlmConfig config, {
-    String glossarySig = '',
+    String variant = '',
   }) =>
       '$_cachePrefix$bookId.$chapterId.${config.targetLanguageName}.${config.model}'
-      '${glossarySig.isEmpty ? '' : '.$glossarySig'}';
+      '${variant.isEmpty ? '' : '.$variant'}';
 
   Future<Map<String, TranslationResult>?> loadCachedTranslations(
     String bookId,
     String chapterId,
     LlmConfig config, {
-    String glossarySig = '',
+    String variant = '',
   }) async {
     final prefs = await _ensure();
     final raw =
-        prefs.getString(cacheKey(bookId, chapterId, config, glossarySig: glossarySig));
+        prefs.getString(cacheKey(bookId, chapterId, config, variant: variant));
     if (raw == null) return null;
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
@@ -278,10 +294,31 @@ class SettingsRepository {
               paragraphId: k,
               translation: (v as Map<String, dynamic>)['t'] as String,
               note: v['n'] as String?,
+              sentences: [
+                for (final pair in v['s'] as List? ?? const [])
+                  (
+                    source: (pair as List)[0] as String,
+                    translation: pair[1] as String,
+                  ),
+              ],
             ),
           ));
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Removes every saved translation and flag of a book, in all languages,
+  /// models and styles.
+  Future<void> removeBookTranslations(String bookId) async {
+    final prefs = await _ensure();
+    final keys = prefs.getKeys().where(
+      (k) =>
+          k.startsWith('$_cachePrefix$bookId.') ||
+          k.startsWith('$_flagsPrefix$bookId.'),
+    );
+    for (final key in keys.toList()) {
+      await prefs.remove(key);
     }
   }
 
@@ -290,15 +327,22 @@ class SettingsRepository {
     String chapterId,
     LlmConfig config,
     Map<String, TranslationResult> translations, {
-    String glossarySig = '',
+    String variant = '',
   }) async {
     final prefs = await _ensure();
     final map = translations.map((k, v) => MapEntry(
           k,
-          {'t': v.translation, 'n': v.note},
+          {
+            't': v.translation,
+            'n': v.note,
+            if (v.sentences.isNotEmpty)
+              's': [
+                for (final p in v.sentences) [p.source, p.translation],
+              ],
+          },
         ));
     await prefs.setString(
-      cacheKey(bookId, chapterId, config, glossarySig: glossarySig),
+      cacheKey(bookId, chapterId, config, variant: variant),
       jsonEncode(map),
     );
   }

@@ -10,8 +10,35 @@ import '../services/book_memory.dart';
 import '../services/book_parser.dart';
 import '../services/glossary.dart';
 import '../services/llm_client.dart';
+import '../services/sentence_splitter.dart';
 import '../services/settings_repository.dart';
+import '../services/style_rules.dart';
 import '../services/translation_validators.dart';
+
+/// One paragraph being translated sentence by sentence.
+class _PartialTranslation {
+  _PartialTranslation(this.sources, Glossary glossary)
+    : masked = [for (final s in sources) glossary.mask(s)];
+
+  final List<String> sources;
+
+  /// [sources] as the model sees them, with glossary terms as tokens.
+  final List<MaskedText> masked;
+
+  /// The replies so far, still masked: one for each of the first sources.
+  final List<TranslationResult> replies = [];
+
+  List<SentencePair> get pairs => [
+    for (var i = 0; i < replies.length; i++)
+      (
+        source: sources[i],
+        translation: Glossary.unmask(
+          replies[i].translation.trim(),
+          masked[i].terms,
+        ),
+      ),
+  ];
+}
 
 /// App-wide state: library, current book, reader settings, AI config.
 class AppState extends ChangeNotifier {
@@ -163,6 +190,10 @@ class AppState extends ChangeNotifier {
   String? get parseError => _parseError;
 
   Future<void> openBook(Book book) async {
+    // A run of the previously open book must not write into this one.
+    _endRun();
+    _chapterTranslations = {};
+    _partials.clear();
     _parsing = true;
     _parseError = null;
     _currentBook = book;
@@ -193,6 +224,7 @@ class AppState extends ChangeNotifier {
       // Per-book translation extras: glossary masking rules and reading notes.
       _glossary = await repo.loadGlossary(book.id);
       _notes = await repo.loadNotes(book.id);
+      _bookKind = await repo.loadBookKind(book.id);
     } catch (e) {
       _parseError = e is BookParseException ? e.message : e.toString();
       _parsedBook = null;
@@ -202,6 +234,7 @@ class AppState extends ChangeNotifier {
   }
 
   void closeBook() {
+    _endRun();
     // Persist the current position before dropping the parsed book.
     final book = _currentBook;
     final parsed = _parsedBook;
@@ -221,6 +254,7 @@ class AppState extends ChangeNotifier {
     _glossary = Glossary.empty;
     _notes = '';
     _chapterTranslations = {};
+    _partials.clear();
     _flaggedParagraphs = <String>{};
     _paragraphIssues.clear();
     _paragraphErrors.clear();
@@ -273,15 +307,34 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> saveLlmConfig(LlmConfig config) async {
+    final before = translationVariant;
     _llmConfig = config;
+    _partials.clear();
     await repo.saveLlmConfig(config);
-    notifyListeners();
+    await _variantChanged(before);
   }
 
   // -------------------------------------------------------------- reader ---
 
   bool _autoTranslate = false;
   bool get autoTranslate => _autoTranslate;
+
+  bool _saveTranslations = true;
+
+  /// Whether translations are kept on this device. When off, they last until
+  /// the chapter is left; ones saved earlier are still shown.
+  bool get saveTranslations => _saveTranslations;
+
+  Future<void> setSaveTranslations(bool v) async {
+    _saveTranslations = v;
+    await repo.saveSaveTranslations(v);
+    // Turned on: keep what is on screen too.
+    if (v && _chapterTranslations.isNotEmpty) {
+      await _cacheChapter();
+      await _persistFlags();
+    }
+    notifyListeners();
+  }
 
   bool _showNotes = true;
   bool get showNotes => _showNotes;
@@ -307,6 +360,7 @@ class AppState extends ChangeNotifier {
   Future<void> loadReaderPrefs() async {
     _autoTranslate = await repo.loadAutoTranslate();
     _showNotes = await repo.loadShowNotes();
+    _saveTranslations = await repo.loadSaveTranslations();
     _fontSize = await repo.loadFontSize();
     _lineHeight = await repo.loadLineHeight();
     _fontFamily = await repo.loadFontFamily();
@@ -314,6 +368,7 @@ class AppState extends ChangeNotifier {
     _margins = await repo.loadMargins();
     _pageView = await repo.loadPageView();
     _bilingualMode = await repo.loadBilingualMode();
+    _style = await repo.loadTranslationStyle();
     notifyListeners();
   }
 
@@ -365,9 +420,9 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 'off' shows only the translation; 'interleaved' alternates original and
-  /// translated paragraphs; 'sideBySide' shows the original and the
-  /// translation in two page columns.
+  /// 'interleaved' shows every sentence with its translation right below it;
+  /// 'sideBySide' shows the original and the translation in two columns;
+  /// 'off' shows the translation in a card under the paragraph.
   Future<void> setBilingualMode(String v) async {
     _bilingualMode = v;
     await repo.saveBilingualMode(v);
@@ -381,50 +436,40 @@ class AppState extends ChangeNotifier {
   Map<String, TranslationResult> get chapterTranslations =>
       Map.unmodifiable(_chapterTranslations);
 
+  /// Paragraphs whose sentences are not all translated yet. Kept when a run
+  /// stops, so coming back to the page continues at the next sentence.
+  final Map<String, _PartialTranslation> _partials = {};
+
+  /// The sentences translated so far of an unfinished paragraph, for display.
+  TranslationResult? partialFor(String paragraphId) {
+    final partial = _partials[paragraphId];
+    if (partial == null || partial.replies.isEmpty) return null;
+    return _assemble(paragraphId, partial);
+  }
+
   final Set<String> _loadingParagraphs = {};
   Set<String> get loadingParagraphs => Set.unmodifiable(_loadingParagraphs);
 
   final Map<String, String> _paragraphErrors = {};
   String? errorFor(String paragraphId) => _paragraphErrors[paragraphId];
 
-  /// True while [translateChapter] is processing chunks.
+  /// True while [translatePage] is running.
   bool _translating = false;
   bool get translating => _translating;
 
-  /// Human-readable progress line, e.g. "Translating chunk 2/5…".
+  /// Human-readable progress line, e.g. "Translating 2/5…".
   String? _translationProgress;
   String? get translationProgress => _translationProgress;
 
-  /// Paragraph-level progress for the running chapter translation.
+  /// Paragraph-level progress for the running page translation.
   int _translationDoneParagraphs = 0;
   int _translationTotalParagraphs = 0;
 
-  /// Chunk-level progress: which chunk of the chapter is in flight.
-  int _translationChunkIndex = 0;
-  int _translationChunkTotal = 0;
-  int _translationChunkSize = 0;
-  int get translationChunkIndex => _translationChunkIndex;
-  int get translationChunkTotal => _translationChunkTotal;
-  int get translationChunkSize => _translationChunkSize;
-  bool get hasChunkProgress => _translationChunkTotal > 0;
-
-  /// Paragraph ids of the chunk currently being translated (shown with a
-  /// spinner); queued paragraphs from later chunks show a calm "queued"
-  /// marker instead so the chunk split is visible in the reading flow.
+  /// Paragraph ids currently being translated by a worker thread (shown
+  /// with a spinner); the remaining pending paragraphs show a calm "queued"
+  /// marker so parallel progress is visible in the reading flow.
   Set<String> _currentChunkParagraphs = const <String>{};
   Set<String> get currentChunkParagraphs => _currentChunkParagraphs;
-
-  /// Effective chunking limits for the running translation. These start at
-  /// the user's configured values but shrink automatically when the provider
-  /// rejects prompts as too long (small-context local models), then reset at
-  /// the start of each chapter translation.
-  int _effectiveChunkBudget = 4000;
-  int _effectiveChunkMaxParagraphs = 4;
-  bool _effectiveContext = true;
-
-  /// Below this effective budget the memory/context tail is dropped from
-  /// prompts too, since that overhead alone can exceed a tiny model's window.
-  static const int _shrinkContextFloor = 1500;
 
   /// Glossary masking rules for the current book (client-side substitution).
   Glossary _glossary = Glossary.empty;
@@ -462,17 +507,17 @@ class AppState extends ChangeNotifier {
   bool get draftingNotes => _draftingNotes;
 
   /// Bilingual mode: 'off' | 'interleaved' | 'sideBySide'.
-  String _bilingualMode = 'off';
+  String _bilingualMode = 'interleaved';
   String get bilingualMode => _bilingualMode;
   bool get bilingualOff => _bilingualMode == 'off';
 
-  /// Replace the glossary of the current book. Cached translations are
-  /// invalidated implicitly through [_glossarySig].
+  /// Replace the glossary of the current book.
   Future<void> saveGlossary(Glossary g) async {
+    final before = translationVariant;
     _glossary = g;
     final book = _currentBook;
     if (book != null) await repo.saveGlossary(book.id, g);
-    notifyListeners();
+    await _variantChanged(before);
   }
 
   /// Persist (or clear) the book's reading notes.
@@ -483,75 +528,264 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Toggles the non-fiction system-prompt mode, persisted with the config.
-  Future<void> saveNonFiction(bool value) async {
-    _llmConfig = _llmConfig.copyWith(nonFiction: value);
-    await repo.saveLlmConfig(_llmConfig);
+  /// Whether the open book is ရသ (fiction) or သုတ (non-fiction).
+  BookKind _bookKind = BookKind.fiction;
+  BookKind get bookKind => _bookKind;
+
+  TranslationStyle _style = const TranslationStyle();
+  TranslationStyle get translationStyle => _style;
+
+  Future<void> setBookKind(BookKind kind) async {
+    final before = translationVariant;
+    _bookKind = kind;
+    final book = _currentBook;
+    if (book != null) await repo.saveBookKind(book.id, kind);
+    await _variantChanged(before);
+  }
+
+  Future<void> setTranslationStyle(TranslationStyle style) async {
+    final before = translationVariant;
+    _style = style;
+    await repo.saveTranslationStyle(style);
+    await _variantChanged(before);
+  }
+
+  /// Everything that gives a chapter a different set of translations. Each
+  /// value has its own cache, so switching back brings the old ones back.
+  String get translationVariant =>
+      '${_llmConfig.targetLanguageName}|${_llmConfig.model}|$_cacheVariant';
+
+  String get _cacheVariant => [
+    _glossarySig,
+    _style.signature(_bookKind),
+  ].where((s) => s.isNotEmpty).join('.');
+
+  /// Shows the open chapter's translations for the new variant, if it is no
+  /// longer [before]: the old ones must not be saved under the new key.
+  Future<void> _variantChanged(String before) async {
+    final book = _parsedBook;
+    if (translationVariant != before) {
+      _endRun();
+      _partials.clear();
+      if (book != null && _currentChapterId != null) {
+        await loadChapterTranslations(book, _currentChapterIndex);
+      }
+    }
     notifyListeners();
   }
+
+  /// The provider settings with the open book's style rules.
+  LlmConfig get _requestConfig => _llmConfig.copyWith(
+    styleRules: styleRulesFor(_llmConfig.targetLanguageName, _bookKind, _style),
+  );
 
   int get translationDoneParagraphs => _translationDoneParagraphs;
   int get translationTotalParagraphs => _translationTotalParagraphs;
 
-  bool _translationCancelled = false;
+  /// Identifies the current page run. Bumping it makes an older run stop at
+  /// its next step without touching the state of the run that replaced it.
+  int _runId = 0;
 
-  /// Ask a running chapter translation to stop after the current chunk.
+  /// Paragraph ids the current page run marked as loading.
+  Set<String> _runParagraphs = const <String>{};
+
+  /// Stop the running page translation right away, so the page the reader
+  /// turned to can start. The request already sent cannot be recalled; its
+  /// paragraph is still kept when it arrives while the chapter is open.
   void cancelTranslation() {
-    _translationCancelled = true;
+    if (!_translating) return;
+    _endRun();
+    notifyListeners();
   }
 
-  /// Translate one paragraph. Returns the result or throws [LlmException].
-  Future<TranslationResult> translateParagraph(
-    String paragraphId,
-    String text,
-  ) async {
+  void _endRun() {
+    _runId++;
+    _loadingParagraphs.removeAll(_runParagraphs);
+    _runParagraphs = const <String>{};
+    _currentChunkParagraphs = const <String>{};
+    _translationProgress = null;
+    _translationDoneParagraphs = 0;
+    _translationTotalParagraphs = 0;
+    _translating = false;
+  }
+
+  /// Translate one paragraph, sentence by sentence. Throws [LlmException]
+  /// when a sentence fails.
+  Future<void> translateParagraph(String paragraphId, String text) async {
+    // Paragraph ids repeat in every chapter, so a reply that arrives after
+    // the chapter changed must not be stored. Each load makes a new map.
+    final chapterMap = _chapterTranslations;
+    final book = _parsedBook;
+    final chapter = book != null && _currentChapterIndex < book.chapters.length
+        ? book.chapters[_currentChapterIndex]
+        : null;
     _loadingParagraphs.add(paragraphId);
     _paragraphErrors.remove(paragraphId);
     notifyListeners();
     try {
-      final masked = _glossary.mask(text);
-      final results = await llm.translateBatch(
-        config: _llmConfig,
-        paragraphs: {paragraphId: masked.text},
-        includeNotes: _showNotes,
+      final done = await _translateSentences(
+        paragraphId,
+        text,
+        chapter?.paragraphs ?? const [],
       );
-      final result = results[paragraphId];
-      if (result == null) {
-        throw const LlmException(
-          'The AI did not return a translation for this paragraph.',
-        );
-      }
-      // _applyValidation stores the unmasked, validated result itself.
-      _applyValidation(paragraphId, masked, result);
-      await _cacheChapter();
-      notifyListeners();
-      return result;
+      if (done) await _cacheChapter();
     } catch (e) {
-      _paragraphErrors[paragraphId] = _isContextOverflow(e)
-          ? 'This paragraph is longer than the AI model\'s context window, '
-              'so it cannot be translated as one piece. Try a model with a '
-              'larger context, or split the paragraph into shorter sentences '
-              'in the book file.'
-          : e.toString();
-      notifyListeners();
+      if (identical(chapterMap, _chapterTranslations)) {
+        _paragraphErrors[paragraphId] = e.toString();
+      }
       rethrow;
     } finally {
-      _loadingParagraphs.remove(paragraphId);
-      notifyListeners();
+      if (identical(chapterMap, _chapterTranslations)) {
+        _loadingParagraphs.remove(paragraphId);
+        notifyListeners();
+      }
     }
   }
 
-  /// Validate a raw model output against the masked source, then restore
-  /// glossary terms. Flags the paragraph when the validator finds issues;
-  /// a clean result clears any previous flag.
-  void _applyValidation(
-    String paragraphId,
-    MaskedText masked,
-    TranslationResult raw,
-  ) {
+  static bool _never() => false;
+
+  /// Translates [text] one sentence per request and shows each sentence as
+  /// soon as it arrives (see [partialFor]). When the last one is in, the
+  /// whole paragraph is validated and stored.
+  ///
+  /// Returns false when it ended early: [stopped] turned true, or the chapter
+  /// or the settings changed. Throws when a sentence fails; the sentences
+  /// before it are kept, so a retry continues from there.
+  Future<bool> _translateSentences(
+    String id,
+    String text,
+    List<String> chapterParagraphs, {
+    bool Function() stopped = _never,
+    void Function(int attempt)? onRetry,
+  }) async {
+    final chapterMap = _chapterTranslations;
+    final sources = splitSentences(text);
+    if (sources.isEmpty) return false;
+    final partial = _partials.putIfAbsent(
+      id,
+      () => _PartialTranslation(sources, _glossary),
+    );
+    final done = partial.replies;
+
+    while (done.length < sources.length) {
+      if (stopped()) return false;
+      final at = done.length;
+      final result = await _translateSentence(
+        id,
+        partial.masked[at].text,
+        _buildMemoryContext(
+          chapterParagraphs,
+          _parseParagraphIndex(id) ?? 0,
+          before: _sentencesBefore(partial),
+        ),
+        stopped: stopped,
+        onRetry: onRetry,
+      );
+      if (result == null || !identical(chapterMap, _chapterTranslations)) {
+        return false;
+      }
+      if (!identical(partial, _partials[id])) return false;
+      // A stopped run and the one that replaced it can both be waiting for
+      // the same sentence; the first reply counts.
+      if (done.length == at) {
+        done.add(result);
+        notifyListeners();
+      }
+    }
+
+    _partials.remove(id);
+    _applyValidation(id, partial);
+    notifyListeners();
+    return true;
+  }
+
+  /// One sentence, with up to two retries. Null when [stopped] turned true
+  /// before an answer came.
+  Future<TranslationResult?> _translateSentence(
+    String id,
+    String sentence,
+    String? memoryContext, {
+    required bool Function() stopped,
+    void Function(int attempt)? onRetry,
+  }) async {
+    // "* * *" and the like: nothing to translate.
+    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(sentence)) {
+      return TranslationResult(paragraphId: id, translation: sentence);
+    }
+    var context = memoryContext;
+    for (var attempt = 1; ; attempt++) {
+      try {
+        final results = await llm.translateBatch(
+          config: _requestConfig,
+          paragraphs: {id: sentence},
+          includeNotes: _showNotes,
+          context: context,
+        );
+        final result = results[id];
+        if (result == null || result.translation.trim().isEmpty) {
+          throw const LlmException(
+            'The AI did not return a translation. Tap the paragraph to retry.',
+          );
+        }
+        return result;
+      } catch (e) {
+        if (stopped()) return null;
+        if (_isContextOverflow(e)) {
+          // A sentence is short, so the context is what does not fit.
+          if (context == null) rethrow;
+          context = null;
+          continue;
+        }
+        if (attempt >= 3) rethrow;
+        onRetry?.call(attempt);
+        await Future<void>.delayed(Duration(seconds: attempt));
+        if (stopped()) return null;
+      }
+    }
+  }
+
+  /// The last few translated sentences of the paragraph being translated, so
+  /// pronouns, names and tone carry over to the next one.
+  TranslatedPair? _sentencesBefore(_PartialTranslation partial) {
+    final pairs = partial.pairs;
+    if (pairs.isEmpty) return null;
+    final last = pairs.sublist(pairs.length > 4 ? pairs.length - 4 : 0);
+    return (
+      source: last.map((p) => p.source).join(' '),
+      translation: _joinSentences(last.map((p) => p.translation)),
+    );
+  }
+
+  String _joinSentences(Iterable<String> sentences) {
+    // Chinese and Japanese put no space between sentences.
+    final spaceless = RegExp(
+      'chinese|japanese|中文|日本',
+      caseSensitive: false,
+    ).hasMatch(_llmConfig.targetLanguageName);
+    return sentences.join(spaceless ? '' : ' ');
+  }
+
+  TranslationResult _assemble(String id, _PartialTranslation partial) {
+    final pairs = partial.pairs;
+    final notes = [
+      for (final r in partial.replies)
+        if (r.note?.trim() case final note? when note.isNotEmpty) note,
+    ];
+    return TranslationResult(
+      paragraphId: id,
+      translation: _joinSentences(pairs.map((p) => p.translation)),
+      note: notes.isEmpty ? null : notes.join('\n'),
+      sentences: pairs,
+    );
+  }
+
+  /// Validate the model's replies against the masked source, then store the
+  /// paragraph with its glossary terms restored. Flags the paragraph when the
+  /// validator finds issues; a clean result clears any previous flag.
+  void _applyValidation(String paragraphId, _PartialTranslation partial) {
     final issues = validate(
-      source: masked.text,
-      output: raw.translation,
+      source: partial.masked.map((m) => m.text).join(' '),
+      output: _joinSentences(partial.replies.map((r) => r.translation.trim())),
       targetLang: _llmConfig.targetLanguageName,
     );
     if (issues.isEmpty) {
@@ -561,72 +795,21 @@ class AppState extends ChangeNotifier {
       _flaggedParagraphs.add(paragraphId);
       _paragraphIssues[paragraphId] = issues;
     }
-    _chapterTranslations[paragraphId] = TranslationResult(
-      paragraphId: raw.paragraphId,
-      translation: Glossary.unmask(raw.translation, masked.terms),
-      note: raw.note,
-    );
+    _chapterTranslations[paragraphId] = _assemble(paragraphId, partial);
     _persistFlags();
   }
 
   Future<void> _persistFlags() async {
     final b = _currentBook;
     final chapterId = _currentChapterId;
-    if (b == null || chapterId == null) return;
+    if (b == null || chapterId == null || !_saveTranslations) return;
     await repo.saveFlags(b.id, chapterId, _flaggedParagraphs.toList());
-  }
-
-  /// Soft character budget per prompt: keeps the request (paragraphs +
-  /// instruction overhead + expected JSON response) well inside the context
-  /// window of typical models, regardless of how many paragraphs a chapter
-  /// has. Also caps the number of paragraphs per chunk, since long chats
-  /// degrade JSON reliability faster than long prompts do. Both are
-  /// user-configurable via Settings (chunkCharBudget / chunkMaxParagraphs);
-  /// the minimums here guard against values too small to work sanely.
-  int get _translationCharBudget =>
-      _llmConfig.chunkCharBudget < 500 ? 500 : _llmConfig.chunkCharBudget;
-  int get _maxChunkParagraphs =>
-      _llmConfig.chunkMaxParagraphs < 1 ? 1 : _llmConfig.chunkMaxParagraphs;
-
-  /// How much of the previous chunk's translation to feed back as context
-  /// for terminology consistency.
-  static const int _contextTailChars = 600;
-
-  /// Write the translation cache to disk every N paragraphs mid-chapter.
-  /// Disk I/O otherwise delays the next chunk from appearing on screen;
-  /// the final state is always cached when the chapter translation ends.
-  static const int _cacheEveryParagraphs = 20;
-
-  /// Group [entries] into chunks that respect both a character budget and a
-  /// paragraph-count cap. A single paragraph over the budget gets its own
-  /// chunk (splitting mid-paragraph would corrupt the translation).
-  List<Map<String, String>> _buildChunks(
-    List<MapEntry<String, String>> entries,
-  ) {
-    final chunks = <Map<String, String>>[];
-    var current = <String, String>{};
-    var currentChars = 0;
-    for (final entry in entries) {
-      final isOversized = entry.value.length > _effectiveChunkBudget;
-      final wouldOverflow =
-          currentChars + entry.value.length > _effectiveChunkBudget;
-      final tooMany = current.length >= _effectiveChunkMaxParagraphs;
-      if (current.isNotEmpty && (isOversized || wouldOverflow || tooMany)) {
-        chunks.add(current);
-        current = <String, String>{};
-        currentChars = 0;
-      }
-      current[entry.key] = entry.value;
-      currentChars += entry.value.length;
-    }
-    if (current.isNotEmpty) chunks.add(current);
-    return chunks;
   }
 
   /// True when the provider rejected the request because the prompt exceeds
   /// the model's context window (e.g. "Prompt is too long: 14820 tokens >
-  /// 8192 maximum context"). Retrying unchanged cannot help; the fix is to
-  /// send fewer characters, so the chunker halves its budget and retries.
+  /// 8192 maximum context"). Retrying unchanged cannot help; the
+  /// sentence is sent again without its context.
   static bool _isContextOverflow(Object? e) =>
       e is LlmException &&
       RegExp(
@@ -634,282 +817,136 @@ class AppState extends ChangeNotifier {
         caseSensitive: false,
       ).hasMatch(e.message);
 
-  /// Translate many paragraphs at once (batch mode / auto-translate).
-  ///
-  /// Paragraphs are grouped into character-budgeted chunks; each chunk is
-  /// retried once, cached incrementally, and isolated on failure so one bad
-  /// chunk never aborts the rest of the chapter. Call [cancelTranslation]
-  /// to stop after the current chunk.
-  Future<void> translateChapter(
+  static int? _parseParagraphIndex(String paragraphId) {
+    if (!paragraphId.startsWith('p-')) return null;
+    return int.tryParse(paragraphId.substring(2));
+  }
+
+  String? _buildMemoryContext(
+    List<String> chapterParagraphs,
+    int index, {
+    TranslatedPair? before,
+  }) {
+    final previous = previousPairs(
+      index: index,
+      sameChapter: (_) => true,
+      pairAt: (i) => _chapterPairAt(chapterParagraphs, i),
+    ).pairs;
+    final (memoryInstruction, memoryReference) =
+        memoryBlock(notes: _notes, previous: [...previous, ?before]);
+    if (memoryInstruction.isEmpty && memoryReference.isEmpty) return null;
+    return [
+      if (memoryInstruction.isNotEmpty) memoryInstruction,
+      if (memoryReference.isNotEmpty) memoryReference,
+    ].join('\n\n');
+  }
+
+  /// Translate the paragraphs on the current page in reading order, sentence
+  /// by sentence, showing every sentence as soon as it is translated.
+  /// Returns false when it was stopped by [cancelTranslation], by opening
+  /// another chapter or book, or when another run is still going.
+  Future<bool> translatePage(
     ParsedBook book,
     int chapterIndex,
     List<String> paragraphIds,
     Map<String, String> texts,
   ) async {
-    final chapterId = book.chapters[chapterIndex].id;
+    if (_translating) return false;
+    final chapter = book.chapters[chapterIndex];
+    final chapterId = chapter.id;
     _currentChapterId = chapterId;
+
     // Only translate what we don't already have.
-    final pending = <String, String>{};
+    final pending = <MapEntry<String, String>>[];
     for (final id in paragraphIds) {
       if (!_chapterTranslations.containsKey(id) &&
           !_loadingParagraphs.contains(id)) {
         final text = texts[id];
-        if (text != null && text.trim().isNotEmpty) pending[id] = text;
+        if (text != null && text.trim().isNotEmpty) {
+          pending.add(MapEntry(id, text));
+        }
       }
     }
-    if (pending.isEmpty) return;
+    if (pending.isEmpty) return true;
 
-    // Start each chapter run at the user's configured limits; the overflow
-    // handler below may shrink them mid-run.
-    _effectiveChunkBudget = _translationCharBudget;
-    _effectiveChunkMaxParagraphs = _maxChunkParagraphs;
-    _effectiveContext = true;
-
-    for (final id in pending.keys) {
-      _loadingParagraphs.add(id);
+    for (final entry in pending) {
+      _loadingParagraphs.add(entry.key);
+      _paragraphErrors.remove(entry.key);
     }
-    _translationCancelled = false;
+    final run = ++_runId;
+    bool stopped() => run != _runId;
+    _runParagraphs = {for (final e in pending) e.key};
     _translating = true;
     _translationDoneParagraphs = 0;
     _translationTotalParagraphs = pending.length;
     notifyListeners();
 
-    // Book memory: notes + previously translated paragraphs of this chapter
-    // give the model context for consistent terminology across the whole run.
-    // Dropped automatically if the effective budget shrinks too far, since
-    // ~4.5k chars of memory alone can overflow a small-context model.
-    var firstPending = paragraphIds.length;
-    for (var i = 0; i < paragraphIds.length; i++) {
-      if (pending.containsKey(paragraphIds[i])) {
-        firstPending = i;
-        break;
-      }
-    }
-    final previous = previousPairs(
-      index: firstPending,
-      sameChapter: (_) => true,
-      pairAt: (i) => _translatedPairAt(paragraphIds, texts, i),
-    ).pairs;
-    final (memoryInstruction, memoryReference) =
-        memoryBlock(notes: _notes, previous: previous);
-    String? memoryContext;
-    if (_effectiveContext &&
-        (memoryInstruction.isNotEmpty || memoryReference.isNotEmpty)) {
-      final parts = <String>[
-        if (memoryInstruction.isNotEmpty) memoryInstruction,
-        if (memoryReference.isNotEmpty) memoryReference,
-      ];
-      memoryContext = parts.join('\n\n');
-    }
-
-    final chunks = _buildChunks(pending.entries.toList());
-    String? contextTail;
     try {
-      _translationChunkTotal = chunks.length;
-      for (var i = 0; i < chunks.length; i++) {
-        if (_translationCancelled) break;
+      for (var idx = 0; idx < pending.length; idx++) {
+        if (stopped()) break;
+        final entry = pending[idx];
+        final id = entry.key;
 
-        final chunk = chunks[i];
-        _translationChunkIndex = i + 1;
-        _translationChunkSize = chunk.length;
-        _currentChunkParagraphs = chunk.keys.toSet();
+        _currentChunkParagraphs = {id};
         _translationProgress =
-            'Chunk $_translationChunkIndex/$_translationChunkTotal · '
-            '$_translationDoneParagraphs/$_translationTotalParagraphs paragraphs done';
+            'Translating ${idx + 1}/$_translationTotalParagraphs…';
         notifyListeners();
 
-        // Send glossary-masked sources so the model keeps placeholders and
-        // names verbatim; restore them after validation.
-        final maskedChunk = <String, String>{};
-        final maskedById = <String, MaskedText>{};
-        for (final entry in chunk.entries) {
-          final masked = _glossary.mask(entry.value);
-          maskedChunk[entry.key] = masked.text;
-          maskedById[entry.key] = masked;
-        }
-
-        // Call the model, retrying with a short backoff on transient
-        // failures. Local providers (Ollama/oMLX) often need a moment
-        // after a 5xx or a busy scheduler, so an immediate retry tends to
-        // fail the same way. Context-overflow errors (HTTP 400 "prompt is
-        // too long") are different: no amount of waiting helps, the only
-        // fix is to send less text, so we stop retrying this chunk and let
-        // the split logic below re-chunk it smaller.
-        Map<String, TranslationResult>? results;
-        Object? lastError;
-        var overflow = false;
-        for (var attempt = 0; attempt < 3; attempt++) {
-          if (_translationCancelled) break;
-          try {
-            results = await llm.translateBatch(
-              config: _llmConfig,
-              paragraphs: maskedChunk,
-              includeNotes: _showNotes,
-              context: [
-                if (_effectiveContext) memoryContext,
-                if (_effectiveContext) contextTail,
-              ]
-                  .where((c) => c != null && c.isNotEmpty)
-                  .join('\n\n'),
-            );
-            lastError = null;
-            overflow = false;
-            break;
-          } catch (e) {
-            lastError = e;
-            if (_isContextOverflow(e)) {
-              overflow = true;
-              break; // Retrying the same size cannot succeed.
-            }
-            if (attempt < 2) {
+        try {
+          final done = await _translateSentences(
+            id,
+            entry.value,
+            chapter.paragraphs,
+            stopped: stopped,
+            onRetry: (attempt) {
+              if (stopped()) return;
               _translationProgress =
-                  'Retry ${attempt + 1}/2 in ${attempt + 1}s · '
-                  'chunk ${i + 1}/${chunks.length}';
+                  'Retry $attempt/2 in ${attempt}s · '
+                  'paragraph ${idx + 1}/$_translationTotalParagraphs';
               notifyListeners();
-              await Future.delayed(Duration(seconds: attempt + 1));
-            }
+            },
+          );
+          if (stopped()) {
+            // The sentence in flight was the paragraph's last one: keep it.
+            if (done) await _cacheChapterFor(book, chapterId);
+            return false;
           }
+          if (done) _translationDoneParagraphs += 1;
+        } catch (e) {
+          if (stopped()) return false;
+          _paragraphErrors[id] = e.toString();
         }
 
-        if (overflow) {
-          if (chunk.length > 1) {
-            // The model rejected this chunk size. Halve the budget and
-            // re-split: the sub-chunks go back at the front of the queue
-            // so this chapter still translates, just in smaller pieces.
-            _effectiveChunkBudget = (_effectiveChunkBudget / 2)
-                .floor()
-                .clamp(300, _translationCharBudget);
-            if (_effectiveChunkBudget == _translationCharBudget) {
-              // Already at the floor and still too long: keep the
-              // per-chunk paragraph cap as the only remaining lever.
-              _effectiveChunkMaxParagraphs =
-                  (_effectiveChunkMaxParagraphs / 2).floor().clamp(1, 99);
-            }
-            _effectiveContext = _effectiveChunkBudget >= _shrinkContextFloor;
-            final smaller = _buildChunks(chunk.entries.toList());
-            chunks.removeAt(i);
-            chunks.insertAll(i, smaller);
-            _translationChunkTotal += smaller.length - 1;
-            notifyListeners();
-            continue;
-          }
-          // A single paragraph larger than the model's whole context
-          // window: nothing we can split, so explain how to work around.
-          for (final id in chunk.keys) {
-            _paragraphErrors[id] =
-                'This paragraph is longer than the AI model\'s context '
-                'window, so it cannot be translated as one piece. Try a '
-                'model with a larger context, or split the paragraph into '
-                'shorter sentences in the book file.';
-          }
-          continue;
-        }
-
-        if (results != null) {
-          for (final entry in results.entries) {
-            final masked = maskedById[entry.key];
-            if (masked != null) {
-              // _applyValidation validates and stores the UNMASKED result.
-              _applyValidation(entry.key, masked, entry.value);
-            } else {
-              _chapterTranslations[entry.key] = entry.value;
-            }
-          }
-          _translationDoneParagraphs += chunk.length;
-          _translationChunkSize = 0;
-          contextTail = _contextTailFrom(results);
-          // The model may omit paragraphs even when the call succeeded.
-          // Surface those explicitly instead of leaving them silently
-          // untranslated with no way to see why.
-          for (final id in chunk.keys) {
-            if (!_chapterTranslations.containsKey(id)) {
-              _paragraphErrors[id] =
-                  'The AI did not return a translation for this paragraph. '
-                  'Tap the paragraph to retry.';
-            }
-          }
-        } else {
-          // Isolate the failure to this chunk's paragraphs and continue.
-          for (final id in chunk.keys) {
-            _paragraphErrors[id] = lastError is LlmException
-                ? lastError.message
-                : lastError.toString();
-          }
-        }
-
-        for (final id in chunk.keys) {
-          _loadingParagraphs.remove(id);
-        }
-        // Paint the finished paragraphs before touching the disk cache, so
-        // translations show up immediately instead of waiting on the I/O.
+        _loadingParagraphs.remove(id);
+        _currentChunkParagraphs = const <String>{};
         notifyListeners();
 
-        // Cache periodically so progress survives an app close, but never
-        // let the cache write delay the next chunk's paint.
-        final paragraphsDone =
-            _chapterTranslations.keys.toSet().intersection(pending.keys.toSet()).length;
-        if (paragraphsDone % _cacheEveryParagraphs == 0) {
+        if (_currentBook != null) {
           await _cacheChapterFor(book, chapterId);
         }
       }
+      return !stopped();
     } finally {
-      for (final id in pending.keys) {
-        _loadingParagraphs.remove(id);
-        // Only drop errors for paragraphs skipped due to cancellation;
-        // real failures must stay visible so the user can retry.
-        if (_translationCancelled && !_chapterTranslations.containsKey(id)) {
-          _paragraphErrors.remove(id);
-        }
+      // A stopped run was already cleaned up by [_endRun]; the state now
+      // belongs to whatever replaced it.
+      if (!stopped()) {
+        _endRun();
+        notifyListeners();
       }
-      // Persist everything translated in this run, even if the periodic
-      // cache interval above never happened to land exactly.
-      if (_currentBook != null) {
-        await _cacheChapterFor(book, chapterId);
-      }
-      _translationProgress = null;
-      _translationDoneParagraphs = 0;
-      _translationTotalParagraphs = 0;
-      _translationChunkIndex = 0;
-      _translationChunkTotal = 0;
-      _translationChunkSize = 0;
-      _currentChunkParagraphs = const <String>{};
-      _translating = false;
-      notifyListeners();
     }
   }
 
-  /// Number of paragraphs in the current chapter that failed to translate
-  /// and can be retried individually.
-  int get failedParagraphCount => _paragraphErrors.length;
-
-  /// Last [contextTailChars] of the chunk's translated text, used as loose
-  /// context so the next chunk keeps consistent terminology and tone.
-  String? _contextTailFrom(Map<String, TranslationResult> results) {
-    final buffer = StringBuffer();
-    for (final result in results.values) {
-      buffer
-        ..writeln(result.translation)
-        ..writeln();
-    }
-    final text = buffer.toString().trim();
-    if (text.isEmpty) return null;
-    return text.length <= _contextTailChars
-        ? text
-        : text.substring(text.length - _contextTailChars);
-  }
-
-  /// Returns the already-stored source=>translation pair at [index], or null
-  /// when that paragraph has no (or an incomplete) translation yet.
-  TranslatedPair? _translatedPairAt(
-    List<String> paragraphIds,
-    Map<String, String> texts,
+  /// Returns the already-stored source=>translation pair at [index] in the
+  /// chapter, or null when that paragraph has no translation yet.
+  TranslatedPair? _chapterPairAt(
+    List<String> chapterParagraphs,
     int index,
   ) {
-    if (index < 0 || index >= paragraphIds.length) return null;
-    final id = paragraphIds[index];
-    final source = texts[id];
+    if (index < 0 || index >= chapterParagraphs.length) return null;
+    final id = 'p-$index';
+    final source = chapterParagraphs[index];
     final translation = _chapterTranslations[id]?.translation;
-    if (source == null || source.trim().isEmpty) return null;
+    if (source.trim().isEmpty) return null;
     if (translation == null || translation.trim().isEmpty) return null;
     return (source: source, translation: translation);
   }
@@ -922,13 +959,13 @@ class AppState extends ChangeNotifier {
 
   Future<void> _cacheChapterFor(ParsedBook book, String chapterId) async {
     final b = _currentBook;
-    if (b == null) return;
+    if (b == null || !_saveTranslations) return;
     await repo.saveCachedTranslations(
       b.id,
       chapterId,
       _llmConfig,
       _chapterTranslations,
-      glossarySig: _glossarySig,
+      variant: _cacheVariant,
     );
   }
 
@@ -940,30 +977,89 @@ class AppState extends ChangeNotifier {
     final b = _currentBook;
     if (b == null) return;
     final chapterId = book.chapters[chapterIndex].id;
+    _endRun();
+    _loadingParagraphs.clear();
     _currentChapterId = chapterId;
-    _chapterTranslations = {};
+    final chapterMap = _chapterTranslations = {};
+    _partials.clear();
     _paragraphErrors.clear();
     final cached = await repo.loadCachedTranslations(
       b.id,
       chapterId,
       _llmConfig,
-      glossarySig: _glossarySig,
+      variant: _cacheVariant,
     );
-    if (cached != null) _chapterTranslations.addAll(cached);
+    // Another chapter was opened while this one was loading.
+    if (!identical(chapterMap, _chapterTranslations)) return;
+    if (cached != null) chapterMap.addAll(cached);
     // Restore validation flags so the flagged-only filter survives reloads.
     // Detailed issues stay empty until the chapter is re-validated.
     final flagIds = await repo.loadFlags(b.id, chapterId);
-    _flaggedParagraphs = flagIds.toSet();
+    if (!identical(chapterMap, _chapterTranslations)) return;
+    // Flags are kept per chapter; one of another variant has nothing to show.
+    _flaggedParagraphs = flagIds.where(chapterMap.containsKey).toSet();
     _paragraphIssues.clear();
     notifyListeners();
   }
 
-  void clearChapterTranslations() {
-    _chapterTranslations = {};
+  /// Forgets the translations of [paragraphIds] in the open chapter, on
+  /// screen and saved, for the language, model and style in use.
+  Future<void> clearTranslations(Iterable<String> paragraphIds) async {
+    final ids = paragraphIds.toSet();
+    _forget(ids);
+    final book = _currentBook;
+    final chapterId = _currentChapterId;
+    if (book != null && chapterId != null) {
+      final variant = _cacheVariant;
+      final config = _llmConfig;
+      // What is saved, not what is shown: unsaved ones must stay unsaved.
+      final saved = await repo.loadCachedTranslations(
+        book.id,
+        chapterId,
+        config,
+        variant: variant,
+      );
+      if (saved != null) {
+        await repo.saveCachedTranslations(
+          book.id,
+          chapterId,
+          config,
+          {
+            for (final e in saved.entries)
+              if (!ids.contains(e.key)) e.key: e.value,
+          },
+          variant: variant,
+        );
+      }
+      final flags = await repo.loadFlags(book.id, chapterId);
+      await repo.saveFlags(book.id, chapterId, [
+        for (final id in flags)
+          if (!ids.contains(id)) id,
+      ]);
+    }
+    notifyListeners();
+  }
+
+  /// Forgets every translation of the open book, in all languages, models
+  /// and styles.
+  Future<void> clearBookTranslations() async {
+    final book = _currentBook;
+    if (book == null) return;
+    _forget({..._chapterTranslations.keys, ..._partials.keys});
     _paragraphErrors.clear();
-    _flaggedParagraphs = <String>{};
-    _paragraphIssues.clear();
-    _currentChapterId = null;
+    await repo.removeBookTranslations(book.id);
+    notifyListeners();
+  }
+
+  void _forget(Set<String> ids) {
+    _endRun();
+    for (final id in ids) {
+      _chapterTranslations.remove(id);
+      _partials.remove(id);
+      _paragraphErrors.remove(id);
+      _flaggedParagraphs.remove(id);
+      _paragraphIssues.remove(id);
+    }
     notifyListeners();
   }
 
@@ -977,10 +1073,12 @@ class AppState extends ChangeNotifier {
 
   /// Drop any cached translation/error for a paragraph and translate again —
   /// used by the "re-translate" action on flagged results.
-  Future<TranslationResult?> retranslateParagraph(String paragraphId, String text) {
+  Future<void> retranslateParagraph(String paragraphId, String text) async {
+    if (_loadingParagraphs.contains(paragraphId)) return;
     _chapterTranslations.remove(paragraphId);
+    _partials.remove(paragraphId);
     _paragraphErrors.remove(paragraphId);
-    return translateParagraph(paragraphId, text);
+    await translateParagraph(paragraphId, text);
   }
 
   /// Ask the model to draft per-book reading notes from excerpts of the
@@ -1008,7 +1106,7 @@ class AppState extends ChangeNotifier {
         title: book.title,
         targetLang: _llmConfig.targetLanguageName,
         excerpts: excerpts,
-        knowledge: _llmConfig.nonFiction,
+        knowledge: _bookKind == BookKind.nonFiction,
       );
       final reply = await llm.draftBookNotes(
         config: _llmConfig,

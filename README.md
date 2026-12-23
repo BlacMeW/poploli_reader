@@ -12,7 +12,14 @@ chapters — powered by any OpenAI-compatible LLM API.
 - 🌐 **Tap-to-translate** — long-press/tap a paragraph to translate it into
   your target language via AI; translations are cached per chapter so cached
   ones render instantly offline.
-- 📖 **Chapter translation** — translate an entire chapter in one request.
+- 📖 **Page translation** — translate only the page being read, one sentence
+  at a time, each shown as soon as it is ready; turning the page moves the translation to the new page.
+- 🈯 **Line-by-line bilingual view** — every sentence with its translation right
+  below it; side-by-side columns and a translation card are also available.
+- 🎭 **ရသ / သုတ book types** — fiction and non-fiction rules per book, with voice,
+  rhythm, diction, readership, technical-term and numeral options.
+- 👆 **Page turning** — swipe left/right, the Previous / Next buttons, or the
+  arrow keys.
 - 💬 **Ask AI** — ask a follow-up question about the selected paragraph.
 - ⚙️ **Configurable AI backend** — base URL, API key and model for any
   OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, **oMLX**, LM Studio, …)

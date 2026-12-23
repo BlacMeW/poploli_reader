@@ -3,12 +3,17 @@ enum BookFormat { epub, txt }
 
 /// Typography choices for the reading view.
 enum FontFamily {
-  serif('serif'),
-  sans('sans');
+  // "serif" and "sans-serif" are real families on Android only; elsewhere an
+  // installed font has to be named, or the choice changes nothing.
+  serif('serif', ['Georgia', 'Times New Roman', 'Noto Serif', 'serif']),
+  sans('sans', ['Helvetica Neue', 'Segoe UI', 'Roboto', 'sans-serif']);
 
   final String name;
 
-  const FontFamily(this.name);
+  /// Fonts to use, best first.
+  final List<String> families;
+
+  const FontFamily(this.name, this.families);
 
   static FontFamily fromName(String value) => FontFamily.values.firstWhere(
         (f) => f.name == value,
@@ -122,24 +127,16 @@ class LlmConfig {
   final String model; // e.g. gpt-4o-mini
   final String targetLanguageName; // e.g. 'Vietnamese'
 
-  /// Soft character budget per translation chunk (prompt size control).
-  final int chunkCharBudget;
-
-  /// Maximum number of paragraphs sent in one translation chunk.
-  final int chunkMaxParagraphs;
-
-  /// When true, the system prompt treats the book as non-fiction
-  /// (facts, terminology, formal register) instead of narrative prose.
-  final bool nonFiction;
+  /// The style rules for the system prompt (see `styleRulesFor`). Set per
+  /// request from the open book, not saved with the provider settings.
+  final String styleRules;
 
   const LlmConfig({
     required this.baseUrl,
     required this.apiKey,
     required this.model,
     required this.targetLanguageName,
-    this.chunkCharBudget = 4000,
-    this.chunkMaxParagraphs = 4,
-    this.nonFiction = false,
+    this.styleRules = '',
   });
 
   /// Whether the minimum settings needed to call the provider are present.
@@ -152,21 +149,20 @@ class LlmConfig {
     String? apiKey,
     String? model,
     String? targetLanguageName,
-    int? chunkCharBudget,
-    int? chunkMaxParagraphs,
-    bool? nonFiction,
+    String? styleRules,
   }) {
     return LlmConfig(
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: apiKey ?? this.apiKey,
       model: model ?? this.model,
       targetLanguageName: targetLanguageName ?? this.targetLanguageName,
-      chunkCharBudget: chunkCharBudget ?? this.chunkCharBudget,
-      chunkMaxParagraphs: chunkMaxParagraphs ?? this.chunkMaxParagraphs,
-      nonFiction: nonFiction ?? this.nonFiction,
+      styleRules: styleRules ?? this.styleRules,
     );
   }
 }
+
+/// One source sentence with its translation.
+typedef SentencePair = ({String source, String translation});
 
 /// One translated paragraph plus optional extra info.
 class TranslationResult {
@@ -174,9 +170,14 @@ class TranslationResult {
   final String translation;
   final String? note; // optional explanation from the model
 
+  /// The paragraph sentence by sentence, for the line-by-line view. Empty for
+  /// translations cached before sentences were stored.
+  final List<SentencePair> sentences;
+
   const TranslationResult({
     required this.paragraphId,
     required this.translation,
     this.note,
+    this.sentences = const [],
   });
 }

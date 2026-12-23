@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show KeyEvent, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
@@ -6,41 +9,61 @@ import 'package:provider/provider.dart';
 import '../app.dart';
 import '../models/models.dart';
 import '../services/llm_client.dart';
+import '../services/sentence_splitter.dart';
+import '../services/spread_paginator.dart';
+import '../services/style_rules.dart';
 import '../state/app_state.dart';
+import '../widgets/page_swipe_detector.dart';
+import '../widgets/translation_style_options.dart';
 import 'settings_screen.dart';
 
-/// Warm sepia paper palette for the reading theme. Seed drives derived
-/// colors (primary, containers); onSurface is overridden for a softer,
-/// non-glaring reading contrast than pure black-on-cream.
-ThemeData _sepiaReaderTheme(ThemeData base) {
-  const seed = Color(0xFF8A6F4E);
-  const paper = Color(0xFFF4ECD8);
-  final scheme = ColorScheme.fromSeed(
-    seedColor: seed,
-    brightness: Brightness.light,
-  ).copyWith(surface: paper, onSurface: const Color(0xFF5B4636));
+/// [base] (the dark app theme) turned into a light reading theme on [paper].
+/// Everything the reader shows takes its colour from here: changing only the
+/// colour scheme would leave the dark theme's near-white text on the page.
+ThemeData _paperTheme(ThemeData base, ColorScheme scheme, Color paper) {
+  final ink = scheme.onSurface;
   return base.copyWith(
     colorScheme: scheme,
     scaffoldBackgroundColor: paper,
-    appBarTheme: base.appBarTheme.copyWith(backgroundColor: paper),
-  );
-}
-
-/// Light reading variant: reuse the app seed but on the light scheme and
-/// the light scaffold color defined in AppColors.
-ThemeData _lightReaderTheme(ThemeData base) {
-  final scheme = ColorScheme.fromSeed(
-    seedColor: AppColors.seed,
-    brightness: Brightness.light,
-  );
-  return base.copyWith(
-    colorScheme: scheme,
-    scaffoldBackgroundColor: AppColors.lightScaffold,
+    canvasColor: paper,
+    textTheme: base.textTheme.apply(bodyColor: ink, displayColor: ink),
+    iconTheme: base.iconTheme.copyWith(color: scheme.onSurfaceVariant),
     appBarTheme: base.appBarTheme.copyWith(
-      backgroundColor: AppColors.lightScaffold,
+      backgroundColor: paper,
+      foregroundColor: ink,
+      titleTextStyle: base.appBarTheme.titleTextStyle?.copyWith(color: ink),
+    ),
+    bottomSheetTheme: base.bottomSheetTheme.copyWith(backgroundColor: paper),
+    dialogTheme: base.dialogTheme.copyWith(backgroundColor: paper),
+    dividerTheme: base.dividerTheme.copyWith(color: scheme.outlineVariant),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: scheme.primary,
+        foregroundColor: scheme.onPrimary,
+      ),
     ),
   );
 }
+
+/// Warm sepia paper: brown ink instead of pure black for a softer contrast.
+ThemeData _sepiaReaderTheme(ThemeData base) {
+  const paper = Color(0xFFF4ECD8);
+  final scheme = ColorScheme.fromSeed(
+    seedColor: const Color(0xFF8A6F4E),
+    brightness: Brightness.light,
+  ).copyWith(surface: paper, onSurface: const Color(0xFF4A382B));
+  return _paperTheme(base, scheme, paper);
+}
+
+/// Light reading variant: the app seed on the light scheme.
+ThemeData _lightReaderTheme(ThemeData base) => _paperTheme(
+  base,
+  ColorScheme.fromSeed(
+    seedColor: AppColors.seed,
+    brightness: Brightness.light,
+  ),
+  AppColors.lightScaffold,
+);
 
 /// Resolve the reader-local theme for [mode]: 'light' | 'dark' | 'sepia'.
 /// 'dark' returns the ambient theme untouched, preserving the current look.
@@ -69,9 +92,6 @@ class ReaderScreen extends StatefulWidget {
 
 class _ReaderScreenState extends State<ReaderScreen> {
   final ScrollController _scrollController = ScrollController();
-  // A ScrollController can only be attached to one scrollable, so the
-  // right column of a two-page spread gets its own controller.
-  final ScrollController _rightScrollController = ScrollController();
 
   // True once the initial openBook() has produced a parsed book so we can
   // restore cached translations for chapter 0.
@@ -85,7 +105,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   // Paginated reading: the current chapter is chunked into pages of
   // paragraph indices (absolute ids, so translation keys still work).
   int _pageIndex = 0;
-  List<List<int>> _chapterPages = [];
+  List<List<PageSlice>> _chapterPages = [];
 
   // Signature of the settings that affect pagination. When it changes we
   // reset scroll to the top of the (possibly new) page so the change is
@@ -147,28 +167,188 @@ class _ReaderScreenState extends State<ReaderScreen> {
       for (int i = 0; i < parsed.chapters[index].paragraphs.length; i++)
         if (!s.flaggedOnly || s.flaggedParagraphs.contains('p-$i')) i,
     ];
+    final paragraphs = parsed.chapters[index].paragraphs;
+    final double = s.pageView == 'double';
+    // Translations arrive while the page is being read. Leaving room for them
+    // from the start keeps paragraphs from moving to another page meanwhile.
+    final withTranslation =
+        s.translating ||
+        s.chapterTranslations.isNotEmpty ||
+        (s.autoTranslate && s.aiConfigured);
+    // Measuring a chapter is too slow for every rebuild.
+    final chapterKey = '${identityHashCode(parsed)}:$index';
+    final layoutKey = [
+      chapterKey,
+      double,
+      s.fontSize,
+      s.lineHeight,
+      s.fontFamily,
+      if (s.flaggedOnly) indices,
+      if (double) ...[
+        s.margins,
+        s.bilingualMode,
+        s.showNotes,
+        withTranslation,
+        _pageMetrics,
+      ],
+    ].join('|');
+    if (layoutKey != _layoutKey) {
+      // The same chapter laid out anew stays at the paragraph being read.
+      final visible = chapterKey == _layoutChapter
+          ? _visibleSlices(double: _layoutDouble)
+          : const <PageSlice>[];
+      _chapterPages = double
+          ? _spreadPages(indices, paragraphs, withTranslation)
+          : _singlePages(indices);
+      _layoutKey = layoutKey;
+      _layoutChapter = chapterKey;
+      _layoutDouble = double;
+      if (visible.isNotEmpty) {
+        final page = _chapterPages.lastIndexWhere(
+          (p) => p.isNotEmpty && _startsBy(p.first, visible.first),
+        );
+        if (page >= 0) _pageIndex = double ? page ~/ 2 : page;
+      }
+    }
+    final units = _unitCount();
+    _pageIndex = units == 0 ? 0 : _pageIndex.clamp(0, units - 1);
+  }
+
+  // What [_chapterPages] was laid out for.
+  String _layoutKey = '';
+  String _layoutChapter = '';
+  bool _layoutDouble = false;
+
+  /// Whether [a] starts at or before the start of [b].
+  static bool _startsBy(PageSlice a, PageSlice b) =>
+      a.paragraph < b.paragraph ||
+      (a.paragraph == b.paragraph && a.from <= b.from);
+
+  static PageSlice _whole(int paragraph) =>
+      (paragraph: paragraph, from: 0, to: null);
+
+  List<List<PageSlice>> _singlePages(List<int> indices) {
     final per = _paragraphsPerPage();
-    // In double-page mode a unit is a spread holding TWO pages, so each
-    // page keeps the same content density as a single-mode page and the
-    // spread visibly reads like two physical book pages side by side.
-    final chunk = s.pageView == 'double' ? per * 2 : per;
-    final pages = <List<int>>[];
-    // Advance by the full chunk so consecutive pages NEVER overlap.
-    // (Advancing by `per` while filling `per * 2` caused the left and
-    // right columns of a spread to duplicate paragraphs.)
-    for (int i = 0; i < indices.length; i += chunk) {
-      final end = (i + chunk).clamp(0, indices.length);
-      pages.add(indices.sublist(i, end));
+    return [
+      for (var i = 0; i < indices.length; i += per)
+        indices.skip(i).take(per).map(_whole).toList(),
+    ];
+  }
+
+  /// The size of one page column of a spread, and the text style and scale
+  /// its text is measured with. Set on every build, before pagination.
+  ({Size size, TextStyle style, TextScaler scaler})? _pageMetrics;
+
+  static const _spreadMaxWidth = 1200.0;
+  static const _spreadGap = 48.0;
+  static const _pageTop = 16.0;
+  static const _pageBottom = 24.0;
+
+  void _updatePageMetrics(BuildContext context, double margins) {
+    final media = MediaQuery.of(context);
+    // The app bar with its progress line, and the bottom bar.
+    final height =
+        media.size.height -
+        media.padding.vertical -
+        (kToolbarHeight + 2) -
+        (kMinInteractiveDimension + 16) -
+        _pageTop -
+        _pageBottom;
+    final width =
+        (min(media.size.width, _spreadMaxWidth) - 2 * margins - _spreadGap) / 2;
+    _pageMetrics = (
+      size: Size(max(width, 80), max(height, 120)),
+      style: DefaultTextStyle.of(context).style.merge(
+        Theme.of(context).textTheme.bodyMedium?.copyWith(
+          // Colour does not matter here and would only cause new layouts.
+          color: Colors.black,
+        ),
+      ),
+      scaler: media.textScaler,
+    );
+  }
+
+  List<List<PageSlice>> _spreadPages(
+    List<int> indices,
+    List<String> paragraphs,
+    bool withTranslation,
+  ) {
+    final metrics = _pageMetrics;
+    // Not built yet: any layout will do, the first build makes the real one.
+    if (metrics == null) return [indices.map(_whole).toList(), const []];
+
+    final s = context.read<AppState>();
+    final width = metrics.size.width;
+    final family = FontFamily.fromName(s.fontFamily);
+    final style = metrics.style.copyWith(
+      fontSize: s.fontSize,
+      height: s.lineHeight,
+      fontFamily: family.families.first,
+      fontFamilyFallback: family.families,
+    );
+    // Height at [width], and the length of the text on a single line.
+    (double, double) measure(String text, double width) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: metrics.scaler,
+      )..layout(maxWidth: width);
+      final result = (painter.height, painter.maxIntrinsicWidth);
+      painter.dispose();
+      return result;
     }
-    _chapterPages = pages;
-    // Re-chunking (e.g. after a font-size change shrinks the page count)
-    // can leave [_pageIndex] out of range; clamp it so keyboard nav and
-    // the progress bar stay consistent.
-    if (_chapterPages.isEmpty) {
-      _pageIndex = 0;
-    } else {
-      _pageIndex = _pageIndex.clamp(0, _chapterPages.length - 1);
-    }
+
+    const padding = 20.0; // around every paragraph
+    // Translations run a little longer than their source, in smaller type.
+    const growth = 1.15;
+    final line = metrics.scaler.scale(s.fontSize) * s.lineHeight;
+    // Only the plain text and the line-by-line view can break in a paragraph.
+    final lineByLine = s.bilingualMode == 'interleaved';
+    final sentences = {
+      for (final i in indices) i: splitSentences(paragraphs[i]),
+    };
+    double notes(int n) => s.showNotes ? n * 17.0 : 0;
+
+    final pairHeights = <(int, int), double>{};
+    double pairHeight(int p, int i) => pairHeights.putIfAbsent((p, i), () {
+      final (source, length) = measure(sentences[p]![i], width);
+      final lines = (length * 0.95 * growth / width).ceil();
+      return source + 2 + lines * line * 0.95 + 14;
+    });
+
+    final heights = <(int, int, int), double>{};
+    double heightOf(int p, int from, int to) =>
+        heights.putIfAbsent((p, from, to), () {
+          final text = paragraphs[p];
+          final all = sentences[p]!;
+          final whole = !lineByLine || (from == 0 && to >= all.length);
+          if (!withTranslation) {
+            final part = whole ? text : all.sublist(from, to).join(' ');
+            return measure(part, width).$1 + padding;
+          }
+          if (lineByLine) {
+            var height = padding;
+            for (var i = from; i < to && i < all.length; i++) {
+              height += pairHeight(p, i);
+            }
+            // The re-translate button and the notes close the paragraph.
+            return to >= all.length
+                ? height + max(20, notes(all.length))
+                : height;
+          }
+          if (s.bilingualMode == 'sideBySide') {
+            final (column, _) = measure(text, max(width / 2 - 21, 40));
+            return column * growth + 50 + notes(all.length) + padding;
+          }
+          final (source, _) = measure(text, width);
+          return source * (1 + growth) + 70 + notes(all.length) + padding;
+        });
+
+    return paginateSpreads(
+      {for (final i in indices) i: lineByLine ? max(1, sentences[i]!.length) : 1},
+      heightOf: heightOf,
+      pageHeight: metrics.size.height,
+    );
   }
 
   /// Number of navigable units in the current chapter: one per page in
@@ -198,8 +378,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   @override
   void dispose() {
+    _autoTranslateTimer?.cancel();
     _scrollController.dispose();
-    _rightScrollController.dispose();
     super.dispose();
   }
 
@@ -211,11 +391,42 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (parsed == null || state.parsing) return;
     if (!_initialLoadDone) {
       _initialLoadDone = true;
-      state.loadChapterTranslations(parsed, index);
+      _loadAndMaybeAutoTranslate(parsed, index);
     } else if (index != _lastChapterIndex) {
-      state.loadChapterTranslations(parsed, index);
+      _loadAndMaybeAutoTranslate(parsed, index);
     }
     _lastChapterIndex = index;
+  }
+
+  Future<void> _loadAndMaybeAutoTranslate(ParsedBook parsed, int index) async {
+    final state = context.read<AppState>();
+    await state.loadChapterTranslations(parsed, index);
+    if (!mounted) return;
+    _rebuildChapterPages();
+    if (state.currentChapterIndex == index) _scheduleAutoTranslate();
+  }
+
+  String? _lastVariant;
+
+  /// A new language, model, book type or style shows its own translations;
+  /// auto-translate then fills in the page being read.
+  void _followVariant(String variant) {
+    final changed = _lastVariant != null && _lastVariant != variant;
+    _lastVariant = variant;
+    if (changed) _scheduleAutoTranslate();
+  }
+
+  Timer? _autoTranslateTimer;
+
+  /// Translates the page the reader settles on. The short wait keeps quick
+  /// page flips from sending a request for every page passed on the way.
+  void _scheduleAutoTranslate() {
+    _autoTranslateTimer?.cancel();
+    final state = context.read<AppState>();
+    if (!state.autoTranslate || !state.aiConfigured) return;
+    _autoTranslateTimer = Timer(const Duration(milliseconds: 400), () {
+      if (mounted) _translateCurrentPage(showCompletionSnackBar: false);
+    });
   }
 
   /// Remembers where the reader is (chapter, page, scroll fraction) so the
@@ -269,25 +480,53 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   void _scrollToTop() {
     setState(() => _scrollFraction = 0.0);
-    for (final controller in [_scrollController, _rightScrollController]) {
-      if (controller.hasClients) {
-        controller.jumpTo(0);
-      }
-    }
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
   }
 
-  void _goToChapter(int index) {
+  void _goToChapter(int index, {bool atLastPage = false}) {
     final state = context.read<AppState>();
+    if (state.translating) state.cancelTranslation();
     state.goToChapter(index);
     _ensureChapterTranslations();
     setState(() {
       _pageIndex = 0;
       _rebuildChapterPages();
+      final units = _unitCount();
+      if (atLastPage && units > 0) _pageIndex = units - 1;
     });
     _scrollToTop();
   }
 
-  /// Handles chapter-level keyboard shortcuts. Returns true when the key was
+  /// Whether there is a page before (or after) the current one in the book.
+  bool _canTurnPage({required bool forward}) {
+    final state = context.read<AppState>();
+    final chapters = state.parsedBook?.chapters.length ?? 0;
+    return forward
+        ? _pageIndex < _unitCount() - 1 ||
+              state.currentChapterIndex < chapters - 1
+        : _pageIndex > 0 || state.currentChapterIndex > 0;
+  }
+
+  /// Turns one page (one spread in double mode), for the bottom buttons,
+  /// swipes and the keyboard alike. Past the chapter's last page the next
+  /// chapter opens; before its first page, the previous chapter's last page.
+  void _turnPage({required bool forward}) {
+    if (!_canTurnPage(forward: forward)) return;
+    final state = context.read<AppState>();
+    final target = _pageIndex + (forward ? 1 : -1);
+    if (target >= 0 && target < _unitCount()) {
+      if (state.translating) state.cancelTranslation();
+      setState(() => _pageIndex = target);
+      _scrollToTop();
+      _scheduleAutoTranslate();
+    } else if (forward) {
+      _goToChapter(state.currentChapterIndex + 1);
+    } else {
+      _goToChapter(state.currentChapterIndex - 1, atLastPage: true);
+    }
+  }
+
+  /// Handles page-turning keyboard shortcuts. Returns true when the key was
   /// consumed so the [Focus] wrapper can stop propagation.
   bool _handleChapterKey(KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
@@ -303,33 +542,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         pressed == LogicalKeyboardKey.pageUp;
     if (!isNext && !isPrev) return false;
 
-    final state = context.read<AppState>();
-    final parsed = state.parsedBook;
-    if (parsed == null || parsed.chapters.isEmpty) return true;
-    final index = state.currentChapterIndex;
-
-    // Paginated mode: move within the chapter first; at the chapter
-    // boundary fall through to chapter navigation. [_pageIndex] counts
-    // pages (single) or spreads (double), matching [_unitCount].
-    final units = _unitCount();
-    if (units > 1) {
-      if (isNext && _pageIndex < units - 1) {
-        setState(() => _pageIndex++);
-        _scrollToTop();
-        return true;
-      }
-      if (isPrev && _pageIndex > 0) {
-        setState(() => _pageIndex--);
-        _scrollToTop();
-        return true;
-      }
-    }
-
-    if (isNext && index < parsed.chapters.length - 1) {
-      _goToChapter(index + 1);
-    } else if (isPrev && index > 0) {
-      _goToChapter(index - 1);
-    }
+    _turnPage(forward: isNext);
     return true;
   }
 
@@ -357,7 +570,109 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
-  Future<void> _translateChapter() async {
+  /// What is on the current page, or on both pages of the current spread.
+  List<PageSlice> _visibleSlices({bool? double}) {
+    double ??= context.read<AppState>().pageView == 'double';
+    final perUnit = double ? 2 : 1;
+    return _chapterPages
+        .skip(_pageIndex * perUnit)
+        .take(perUnit)
+        .expand((page) => page)
+        .toList();
+  }
+
+  /// Chapter indices of the paragraphs on the current page or spread, also
+  /// those that began on the page before or go on after it.
+  Set<int> _visibleParagraphs() => {
+    for (final slice in _visibleSlices()) slice.paragraph,
+  };
+
+  /// Asks what to clear, then forgets those translations.
+  Future<void> _clearTranslations() async {
+    final state = context.read<AppState>();
+    final chapter = state.parsedBook?.chapters[state.currentChapterIndex];
+    if (chapter == null) return;
+    final scope = await showDialog<String>(
+      context: context,
+      builder: (themeContext) => Theme(
+        data: _readThemeOf(themeContext, state.readTheme),
+        child: Builder(
+          builder: (dialogContext) {
+            Widget option(String value, String title, String detail) =>
+                SimpleDialogOption(
+                  onPressed: () => Navigator.pop(dialogContext, value),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: dialogContext.texts.titleSmall),
+                      Text(
+                        detail,
+                        style: dialogContext.texts.bodySmall?.copyWith(
+                          color: dialogContext.colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+            return SimpleDialog(
+              title: Text(
+                'Clear translations',
+                style: dialogContext.texts.titleLarge,
+              ),
+              children: [
+                option('page', 'This page', 'In the current language and style'),
+                option(
+                  'chapter',
+                  'This chapter',
+                  'In the current language and style',
+                ),
+                option(
+                  'book',
+                  'Whole book',
+                  'In every language and style. This cannot be undone.',
+                ),
+                Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 16),
+                    child: TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+    if (scope == null || !mounted) return;
+    switch (scope) {
+      case 'page':
+        await state.clearTranslations(_visibleParagraphs().map((i) => 'p-$i'));
+      case 'chapter':
+        await state.clearTranslations([
+          for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i',
+        ]);
+      case 'book':
+        await state.clearBookTranslations();
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Translations cleared')));
+  }
+
+  /// Translates only the paragraphs currently visible on the current
+  /// page (or two-page spread in double mode), so the reader gets an
+  /// instant translation of what they are reading instead of waiting
+  /// for the whole chapter. Already-cached paragraphs are skipped by
+  /// the translation engine, so re-tapping after moving pages only
+  /// translates the newly visible ones.
+  Future<void> _translateCurrentPage({
+    bool showCompletionSnackBar = true,
+  }) async {
     final state = context.read<AppState>();
     final parsed = state.parsedBook;
     if (parsed == null) return;
@@ -365,23 +680,29 @@ class _ReaderScreenState extends State<ReaderScreen> {
       _promptConfigureAi();
       return;
     }
+    if (_chapterPages.isEmpty ||
+        _pageIndex < 0 ||
+        _pageIndex >= _chapterPages.length) {
+      return;
+    }
     final index = state.currentChapterIndex;
     final chapter = parsed.chapters[index];
-    final ids = List.generate(chapter.paragraphCount, (i) => 'p-$i');
+    final pageIndices = _visibleParagraphs();
+    final ids = [for (final i in pageIndices) 'p-$i'];
     final texts = {
-      for (var i = 0; i < chapter.paragraphs.length; i++)
-        'p-$i': chapter.paragraphs[i],
+      for (final i in pageIndices)
+        if (i < chapter.paragraphs.length) 'p-$i': chapter.paragraphs[i],
     };
     try {
-      await state.translateChapter(parsed, index, ids, texts);
-      if (!mounted) return;
-      final failed = state.failedParagraphCount;
+      final finished = await state.translatePage(parsed, index, ids, texts);
+      if (!mounted || !finished || !showCompletionSnackBar) return;
+      final failed = ids.where((id) => state.errorFor(id) != null).length;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             failed > 0
-                ? 'Translation finished with $failed failed paragraph${failed == 1 ? '' : 's'} — tap a paragraph to retry'
-                : 'Chapter translated',
+                ? 'Page translated with $failed failed paragraph${failed == 1 ? '' : 's'} — tap a paragraph to retry'
+                : 'Page translated',
           ),
         ),
       );
@@ -443,147 +764,150 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          final colors = dialogContext.colors;
-          final texts = dialogContext.texts;
-          return AlertDialog(
-            title: Row(
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: colors.primary.withValues(alpha: 0.15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    Icons.auto_awesome_rounded,
-                    size: 18,
-                    color: colors.primary,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    'Ask AI about this passage',
-                    style: texts.titleMedium,
-                  ),
-                ),
-              ],
-            ),
-            content: SizedBox(
-              width: 480,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+      builder: (themeContext) => Theme(
+        data: _readThemeOf(themeContext, state.readTheme),
+        child: StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final colors = dialogContext.colors;
+            final texts = dialogContext.texts;
+            return AlertDialog(
+              title: Row(
                 children: [
                   Container(
-                    width: double.maxFinite,
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                    width: 34,
+                    height: 34,
                     decoration: BoxDecoration(
-                      color: colors.primary.withValues(alpha: 0.08),
-                      borderRadius: const BorderRadius.horizontal(
-                        right: Radius.circular(8),
-                      ),
-                      border: Border(
-                        left: BorderSide(color: colors.primary, width: 3),
-                      ),
+                      color: colors.primary.withValues(alpha: 0.15),
+                      shape: BoxShape.circle,
                     ),
+                    child: Icon(
+                      Icons.auto_awesome_rounded,
+                      size: 18,
+                      color: colors.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
                     child: Text(
-                      passage,
-                      maxLines: 4,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontStyle: FontStyle.italic,
-                        color: colors.onSurfaceVariant,
-                      ),
+                      'Ask AI about this passage',
+                      style: texts.titleMedium,
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    controller: controller,
-                    enabled: !asking,
-                    decoration: InputDecoration(
-                      hintText: 'e.g. Explain this metaphor',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      isDense: true,
-                    ),
-                    onSubmitted: (q) =>
-                        q.trim().isEmpty ? null : ask(setDialogState),
-                  ),
-                  if (asking)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 14),
-                      child: Center(
-                        child: SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      ),
-                    ),
-                  if (answer != null)
-                    Container(
-                      width: double.maxFinite,
-                      margin: const EdgeInsets.only(top: 14),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: colors.primaryContainer.withValues(alpha: 0.25),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: colors.primary.withValues(alpha: 0.25),
-                        ),
-                      ),
-                      child: SelectableText(
-                        answer!,
-                        style: const TextStyle(height: 1.4),
-                      ),
-                    ),
-                  if (error != null)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            Icons.error_outline,
-                            size: 16,
-                            color: colors.error,
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              error!,
-                              style: TextStyle(
-                                color: colors.error,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
                 ],
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: asking
-                    ? null
-                    : () => Navigator.of(dialogContext).pop(),
-                child: const Text('Close'),
+              content: SizedBox(
+                width: 480,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: double.maxFinite,
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: 0.08),
+                        borderRadius: const BorderRadius.horizontal(
+                          right: Radius.circular(8),
+                        ),
+                        border: Border(
+                          left: BorderSide(color: colors.primary, width: 3),
+                        ),
+                      ),
+                      child: Text(
+                        passage,
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontStyle: FontStyle.italic,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: controller,
+                      enabled: !asking,
+                      decoration: InputDecoration(
+                        hintText: 'e.g. Explain this metaphor',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        isDense: true,
+                      ),
+                      onSubmitted: (q) =>
+                          q.trim().isEmpty ? null : ask(setDialogState),
+                    ),
+                    if (asking)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 14),
+                        child: Center(
+                          child: SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      ),
+                    if (answer != null)
+                      Container(
+                        width: double.maxFinite,
+                        margin: const EdgeInsets.only(top: 14),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: colors.primaryContainer.withValues(alpha: 0.25),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: colors.primary.withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: SelectableText(
+                          answer!,
+                          style: const TextStyle(height: 1.4),
+                        ),
+                      ),
+                    if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: 16,
+                              color: colors.error,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                error!,
+                                style: TextStyle(
+                                  color: colors.error,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
               ),
-              FilledButton.icon(
-                onPressed: asking ? null : () => ask(setDialogState),
-                icon: const Icon(Icons.send_rounded, size: 16),
-                label: const Text('Ask'),
-              ),
-            ],
-          );
-        },
+              actions: [
+                TextButton(
+                  onPressed: asking
+                      ? null
+                      : () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Close'),
+                ),
+                FilledButton.icon(
+                  onPressed: asking ? null : () => ask(setDialogState),
+                  icon: const Icon(Icons.send_rounded, size: 16),
+                  label: const Text('Ask'),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
 
@@ -610,8 +934,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final state = context.read<AppState>();
     final parsed = state.parsedBook;
     if (parsed == null) return;
-    showModalBottomSheet<void>(
-      context: context,
+    _showReaderSheet(
       builder: (sheetContext) {
         final colors = sheetContext.colors;
         final texts = sheetContext.texts;
@@ -714,11 +1037,41 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
-  void _showReaderControls() {
+  void _showReaderControls() => _showReaderSheet(
+    isScrollControlled: true,
+    builder: (sheetContext) => _ReaderControlsSheet(
+      onClearTranslations: () {
+        Navigator.pop(sheetContext);
+        _clearTranslations();
+      },
+    ),
+  );
+
+  /// A bottom sheet in the reading theme. It follows the theme while open, so
+  /// choosing one in the sheet shows on the sheet as well.
+  void _showReaderSheet({
+    required WidgetBuilder builder,
+    bool isScrollControlled = false,
+  }) {
     showModalBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
-      builder: (_) => const _ReaderControlsSheet(),
+      isScrollControlled: isScrollControlled,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        final mode = sheetContext.select<AppState, String>((s) => s.readTheme);
+        final theme = _readThemeOf(sheetContext, mode);
+        return Theme(
+          data: theme,
+          child: Material(
+            color:
+                theme.bottomSheetTheme.backgroundColor ??
+                theme.colorScheme.surface,
+            shape: theme.bottomSheetTheme.shape,
+            clipBehavior: Clip.antiAlias,
+            child: Builder(builder: builder),
+          ),
+        );
+      },
     );
   }
 
@@ -729,6 +1082,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     return Consumer<AppState>(
       builder: (context, state, _) {
         _ensureChapterTranslations();
+        _followVariant(state.translationVariant);
 
         if (state.currentBook?.id != widget.book.id) {
           // Book was switched underneath us; (re)open it.
@@ -835,6 +1189,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
         // Re-chunk the chapter whenever it (or the page size) changes and
         // clamp the current page so settings changes can't go out of range.
+        _updatePageMetrics(context, state.margins);
         _rebuildChapterPages();
         _savePosition();
         final unitCount = _unitCount();
@@ -861,7 +1216,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
         return Theme(
           data: _readThemeOf(context, state.readTheme),
-          child: Focus(
+          // A context below the Theme: everything here is in its colours.
+          child: Builder(builder: (context) => Focus(
             autofocus: true,
             onKeyEvent: (node, event) => _handleChapterKey(event)
                 ? KeyEventResult.handled
@@ -915,10 +1271,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                 const SizedBox(width: 4),
                                 Expanded(
                                   child: Text(
-                                    state.hasChunkProgress
-                                        ? 'Chunk ${state.translationChunkIndex}/${state.translationChunkTotal} · '
-                                          '${state.translationDoneParagraphs}/${state.translationTotalParagraphs} paragraphs'
-                                        : (state.translationProgress ?? 'Translating...'),
+                                    state.translationProgress ?? 'Translating...',
                                     style: context.texts.bodySmall,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
@@ -938,24 +1291,22 @@ class _ReaderScreenState extends State<ReaderScreen> {
                               ],
                             ),
                             const SizedBox(height: 4),
-                            if (state.hasChunkProgress)
-                              // Segmented bar: one segment per chunk, each
-                              // segment itself shows paragraph progress so the
-                              // chapter-splitting is visible at a glance.
-                              _ChunkProgressBar(state: state)
-                            else
-                              LinearProgressIndicator(
-                                minHeight: 3,
-                              ),
+                            LinearProgressIndicator(
+                              minHeight: 3,
+                              value: state.translationTotalParagraphs > 0
+                                  ? state.translationDoneParagraphs /
+                                        state.translationTotalParagraphs
+                                  : null,
+                            ),
                           ],
                         ),
                       ),
                     )
                   else
                     IconButton(
-                      tooltip: 'Auto-translate chapter',
+                      tooltip: 'Translate this page',
                       icon: const Icon(Icons.translate_rounded),
-                      onPressed: _translateChapter,
+                      onPressed: _translateCurrentPage,
                     ),
                   IconButton(
                     tooltip: 'Reader settings',
@@ -979,8 +1330,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       TextButton.icon(
-                        onPressed: index > 0
-                            ? () => _goToChapter(index - 1)
+                        onPressed: _canTurnPage(forward: false)
+                            ? () => _turnPage(forward: false)
                             : null,
                         icon: const Icon(Icons.chevron_left_rounded),
                         label: const Text('Previous'),
@@ -994,7 +1345,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           color: context.colors.surfaceContainerHighest
                               .withValues(alpha: 0.6),
                           borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: AppColors.hairline),
+                          border: Border.all(
+                            color: context.colors.outlineVariant,
+                          ),
                         ),
                         child: Text(
                           unitCount > 1
@@ -1004,8 +1357,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         ),
                       ),
                       TextButton.icon(
-                        onPressed: index < parsed.chapters.length - 1
-                            ? () => _goToChapter(index + 1)
+                        onPressed: _canTurnPage(forward: true)
+                            ? () => _turnPage(forward: true)
                             : null,
                         label: const Text('Next'),
                         icon: const Icon(Icons.chevron_right_rounded),
@@ -1014,147 +1367,114 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   ),
                 ),
               ),
-              body: Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: doubleMode ? 1040 : 720,
-                  ),
-                  child: Builder(
-                    builder: (context) {
-                      // Two-page spread whenever double mode is selected.
-                      final spread = doubleMode;
-
-                      // The pages addressed by the current unit ([page]):
-                      // one page in single/narrow mode, two in a spread.
-                      final leftList =
-                          _chapterPages[doubleMode ? 2 * page : page];
-                      final rightList =
-                          doubleMode && 2 * page + 1 < _chapterPages.length
-                          ? _chapterPages[2 * page + 1]
-                          : const <int>[];
-                      final isLastUnit = page == unitCount - 1;
-
-                      Widget paragraphAt(int i) => _ParagraphView(
-                        paragraphId: 'p-$i',
-                        text: chapter.paragraphs[i],
-                        fontSize: state.fontSize,
-                        lineHeight: state.lineHeight,
-                        fontFamily: fontFamily,
-                        onTranslate: _translateParagraph,
-                        onAskAi: _askAi,
-                        onRetranslate: (id) => state.retranslateParagraph(
-                          id,
-                          chapter.paragraphs[i],
-                        ),
-                      );
-
-                      Widget endNav() => _ChapterEndNav(
-                        hasNext: index < parsed.chapters.length - 1,
-                        hasPrev: index > 0,
-                        onNext: () => _goToChapter(index + 1),
-                        onPrev: () => _goToChapter(index - 1),
-                      );
-
-                      EdgeInsets pagePadding() => EdgeInsets.fromLTRB(
-                        state.margins,
-                        16,
-                        state.margins,
-                        24,
-                      );
-
-                      // One reading column: a page's paragraphs, with the
-                      // chapter-end nav appended after the final unit.
-                      Widget pageColumn(
-                        List<int> list,
-                        bool withEndNav, {
-                        ScrollController? controller,
-                      }) => ListView.builder(
-                        controller: controller ?? _scrollController,
-                        padding: pagePadding(),
-                        itemCount: list.length + (withEndNav ? 1 : 0),
-                        itemBuilder: (context, row) {
-                          if (withEndNav && row == list.length) {
-                            return endNav();
-                          }
-                          return paragraphAt(list[row]);
-                        },
-                      );
-
-                      if (!spread) {
-                        // Single mode (or double mode in a narrow window):
-                        // show the pages of this unit stacked vertically so
-                        // no content is skipped.
-                        if (rightList.isEmpty) {
-                          return pageColumn(leftList, isLastUnit);
-                        }
-                        final rows = leftList.length + rightList.length;
-                        return ListView.builder(
-                          controller: _scrollController,
-                          padding: pagePadding(),
-                          itemCount: rows + (isLastUnit ? 1 : 0),
-                          itemBuilder: (context, row) {
-                            if (isLastUnit && row == rows) {
-                              return endNav();
-                            }
-                            final list = row < leftList.length
-                                ? leftList
-                                : rightList;
-                            return paragraphAt(
-                              list[row < leftList.length
-                                  ? row
-                                  : row - leftList.length],
-                            );
-                          },
-                        );
+              body: PageSwipeDetector(
+                onSwipe: (forward) => _turnPage(forward: forward),
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: doubleMode ? _spreadMaxWidth : 720,
+                    ),
+                    child: Builder(
+                      builder: (context) {
+                        if (_chapterPages.isEmpty) {
+                        return _EmptyChapter(flaggedOnly: state.flaggedOnly);
                       }
+                        final isLastUnit = page == unitCount - 1;
 
-                      // Two-page spread: each page reads top-to-bottom in
-                      // its own column, like a physical book. The columns
-                      // share one scroll controller so arrow keys / the
-                      // progress fraction stay consistent.
-                      return Padding(
-                        padding: EdgeInsets.fromLTRB(
+                        Widget paragraphAt(PageSlice slice) => _ParagraphView(
+                          paragraphId: 'p-${slice.paragraph}',
+                          text: chapter.paragraphs[slice.paragraph],
+                          from: slice.from,
+                          to: slice.to,
+                          fontSize: state.fontSize,
+                          lineHeight: state.lineHeight,
+                          fontFamily: fontFamily,
+                          onTranslate: _translateParagraph,
+                          onAskAi: _askAi,
+                          onRetranslate: (id) => state.retranslateParagraph(
+                            id,
+                            chapter.paragraphs[slice.paragraph],
+                          ),
+                        );
+
+                        Widget endNav() => _ChapterEndNav(
+                          hasNext: index < parsed.chapters.length - 1,
+                          hasPrev: index > 0,
+                          onNext: () => _goToChapter(index + 1),
+                          onPrev: () => _goToChapter(index - 1),
+                        );
+
+                        final padding = EdgeInsets.fromLTRB(
                           state.margins,
-                          0,
+                          _pageTop,
                           state.margins,
-                          0,
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Expanded(child: pageColumn(leftList, false)),
-                            const SizedBox(width: 24),
+                          _pageBottom,
+                        );
+
+                        if (!doubleMode) {
+                          final list = _chapterPages[page];
+                          return ListView.builder(
+                            controller: _scrollController,
+                            padding: padding,
+                            itemCount: list.length + (isLastUnit ? 1 : 0),
+                            itemBuilder: (context, row) => row == list.length
+                                ? endNav()
+                                : paragraphAt(list[row]),
+                          );
+                        }
+
+                        // Two facing pages with the fold between them. They
+                        // are filled to fit the window; when translations
+                        // turn out longer, both scroll as one sheet.
+                        Widget pageColumn(List<PageSlice> list, {Widget? end}) =>
                             Expanded(
-                              child: Stack(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Positioned.fill(
-                                    child: pageColumn(
-                                      rightList,
-                                      false,
-                                      controller: _rightScrollController,
-                                    ),
-                                  ),
-                                  if (isLastUnit && rightList.isEmpty)
-                                    Align(
-                                      alignment: Alignment.topCenter,
-                                      child: Padding(
-                                        padding: const EdgeInsets.only(top: 16),
-                                        child: endNav(),
-                                      ),
-                                    ),
+                                  for (final slice in list) paragraphAt(slice),
+                                  ?end,
                                 ],
+                              ),
+                            );
+                        return Stack(
+                          children: [
+                            Positioned.fill(
+                              child: Center(
+                                child: VerticalDivider(
+                                  width: 1,
+                                  indent: _pageTop,
+                                  endIndent: _pageTop,
+                                  color: context.colors.outlineVariant,
+                                ),
+                              ),
+                            ),
+                            Positioned.fill(
+                              child: SingleChildScrollView(
+                                controller: _scrollController,
+                                padding: padding,
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    pageColumn(_chapterPages[2 * page]),
+                                    const SizedBox(width: _spreadGap),
+                                    pageColumn(
+                                      _chapterPages[2 * page + 1],
+                                      end: isLastUnit ? endNav() : null,
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ],
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
+          )),
         );
       },
     );
@@ -1178,8 +1498,10 @@ class _ChapterEndNav extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.only(top: 28),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        spacing: 12,
+        runSpacing: 12,
         children: [
           OutlinedButton.icon(
             onPressed: hasPrev ? onPrev : null,
@@ -1197,50 +1519,39 @@ class _ChapterEndNav extends StatelessWidget {
   }
 }
 
-/// Segmented progress bar: one segment per translation chunk. Completed
-/// chunks are solid, the in-flight chunk animates, pending chunks stay
-/// faint — making the chunk-by-chunk split visible while translating.
-class _ChunkProgressBar extends StatelessWidget {
-  final AppState state;
+/// Shown when there is no paragraph to read: an empty chapter, or "flagged
+/// only" in a chapter without flags.
+class _EmptyChapter extends StatelessWidget {
+  final bool flaggedOnly;
 
-  const _ChunkProgressBar({required this.state});
+  const _EmptyChapter({required this.flaggedOnly});
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final total = state.translationChunkTotal;
-    final current = state.translationChunkIndex;
-    return SizedBox(
-      height: 4,
-      child: Row(
-        children: [
-          for (var i = 0; i < total; i++) ...[
-            if (i > 0) const SizedBox(width: 2),
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: _buildSegment(context, scheme, i + 1, current),
-              ),
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              flaggedOnly
+                  ? 'No flagged paragraphs in this chapter'
+                  : 'This chapter has no text',
+              textAlign: TextAlign.center,
+              style: context.texts.titleMedium,
             ),
+            if (flaggedOnly) ...[
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () => context.read<AppState>().setFlaggedOnly(false),
+                child: const Text('Show all paragraphs'),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
-  }
-
-  Widget _buildSegment(BuildContext context, ColorScheme scheme, int index, int current) {
-    if (index < current) {
-      return ColoredBox(color: scheme.primary);
-    }
-    if (index == current) {
-      // Intra-chunk progress isn't exposed, so show a fixed partial fill
-      // plus the animated indicator track for a subtle "in flight" feel.
-      return ColoredBox(
-        color: scheme.primary,
-        child: Opacity(opacity: 0.45, child: const LinearProgressIndicator()),
-      );
-    }
-    return ColoredBox(color: scheme.primary.withValues(alpha: 0.15));
   }
 }
 
@@ -1249,6 +1560,11 @@ class _ChunkProgressBar extends StatelessWidget {
 class _ParagraphView extends StatelessWidget {
   final String paragraphId;
   final String text;
+
+  /// The sentences to show, when the paragraph is spread over two pages.
+  /// What belongs to the whole paragraph (notes, buttons) is on its last part.
+  final int from;
+  final int? to;
   final double fontSize;
   final double lineHeight;
   final FontFamily fontFamily;
@@ -1259,6 +1575,8 @@ class _ParagraphView extends StatelessWidget {
   const _ParagraphView({
     required this.paragraphId,
     required this.text,
+    required this.from,
+    required this.to,
     required this.fontSize,
     required this.lineHeight,
     required this.fontFamily,
@@ -1271,16 +1589,39 @@ class _ParagraphView extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final isLoading = state.loadingParagraphs.contains(paragraphId);
-    // While a chapter translation runs, every remaining paragraph is marked
-    // as loading; only the ones in the chunk currently in flight get a
-    // spinner so the chunk-by-chunk progress is visible in the text.
-    final showSpinner = isLoading && state.currentChunkParagraphs.contains(
-      paragraphId,
-    );
+    // While a page translation runs, every remaining paragraph is marked as
+    // loading; only the one being translated gets a spinner. A paragraph
+    // tapped on its own (no page run) always does.
+    final showSpinner =
+        isLoading &&
+        (!state.translating ||
+            state.currentChunkParagraphs.contains(paragraphId));
     final showQueued =
         isLoading && !showSpinner && state.translating;
     final error = state.errorFor(paragraphId);
-    final result = state.chapterTranslations[paragraphId];
+    // Sentences appear one by one while the paragraph is being translated.
+    final finished = state.chapterTranslations[paragraphId];
+    final result = finished ?? state.partialFor(paragraphId);
+    // Line by line: the translated sentences, each above its translation,
+    // take the place of the paragraph text.
+    final pairs = result?.sentences ?? const <SentencePair>[];
+    final lineByLine =
+        state.bilingualMode == 'interleaved' &&
+        (pairs.isNotEmpty || (result == null && showSpinner));
+    final isWhole = from == 0 && to == null;
+    final isEnd = to == null;
+    final sentences = lineByLine || !isWhole
+        ? splitSentences(text)
+        : const <String>[];
+    final end = to ?? max(sentences.length, pairs.length);
+    final sourceStyle = TextStyle(
+      fontSize: fontSize,
+      height: lineHeight,
+      fontFamily: fontFamily.families.first,
+      fontFamilyFallback: fontFamily.families,
+    );
+    // The two columns already contain the source.
+    final sideBySide = state.bilingualMode == 'sideBySide' && result != null;
     final showNotes = state.showNotes;
     final scheme = context.colors;
     final issues = state.issuesFor(paragraphId);
@@ -1294,68 +1635,26 @@ class _ParagraphView extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SelectableText(
-              text,
-              style: TextStyle(
-                fontSize: fontSize,
-                height: lineHeight,
-                fontFamily: fontFamily.name,
-              ),
-            ),
-            if (showSpinner)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: scheme.primary,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Translating…',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
+            if (lineByLine)
+              _LineByLine(
+                pairs: pairs.take(end).skip(from).toList(),
+                remaining: finished != null
+                    ? const []
+                    : sentences
+                          .take(end)
+                          .skip(max(from, pairs.length))
+                          .toList(),
+                // The spinner is with the sentence being translated.
+                translating:
+                    showSpinner && pairs.length >= from && pairs.length < end,
+                sourceStyle: sourceStyle,
               )
-            else if (showQueued)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.hourglass_empty_rounded,
-                      size: 13,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Queued…',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
+            else if (!sideBySide)
+              SelectableText(
+                isWhole ? text : sentences.take(end).skip(from).join(' '),
+                style: sourceStyle,
               ),
-            if (error != null && !isLoading)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  error,
-                  style: TextStyle(fontSize: 13, color: scheme.error),
-                ),
-              ),
-            if (result != null) ...[
+            if (result != null && isEnd) ...[
               if (issues.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Row(
@@ -1392,7 +1691,16 @@ class _ParagraphView extends StatelessWidget {
               ],
               const SizedBox(height: 10),
               if (state.bilingualMode == 'interleaved')
-                _InterleavedTranslation(result: result)
+                _InterleavedTranslation(
+                  result: result,
+                  showText: !lineByLine,
+                  showNotes: showNotes,
+                  fontSize: fontSize,
+                  lineHeight: lineHeight,
+                  onRetranslate: finished == null
+                      ? null
+                      : () => onRetranslate(paragraphId),
+                )
               else if (state.bilingualMode == 'sideBySide')
                 _SideBySideTranslation(
                   sourceText: text,
@@ -1412,6 +1720,40 @@ class _ParagraphView extends StatelessWidget {
                   onRetranslate: () => onRetranslate(paragraphId),
                 ),
             ],
+            if (showSpinner && !lineByLine && isEnd)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: _TranslatingRow(),
+              )
+            else if (showQueued && isEnd)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.hourglass_empty_rounded,
+                      size: 13,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Queued…',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (error != null && !isLoading && isEnd)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  error,
+                  style: TextStyle(fontSize: 13, color: scheme.error),
+                ),
+              ),
           ],
         ),
       ),
@@ -1435,50 +1777,146 @@ Widget _retranslateButton(ColorScheme scheme, Future<void> Function() onTap) {
   );
 }
 
-/// Translation under the source paragraph with no container chrome
-/// (interleaved bilingual mode).
-class _InterleavedTranslation extends StatelessWidget {
-  final TranslationResult result;
-
-  const _InterleavedTranslation({required this.result});
+/// "Translating…" with a small spinner.
+class _TranslatingRow extends StatelessWidget {
+  const _TranslatingRow();
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colors;
-    final note = result.note;
-    final hasNote = note != null && note.trim().isNotEmpty;
+    return Row(
+      children: [
+        SizedBox(
+          width: 14,
+          height: 14,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: scheme.primary,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          'Translating…',
+          style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
+        ),
+      ],
+    );
+  }
+}
+
+/// A paragraph sentence by sentence, each with its translation right below.
+/// Sentences not translated yet follow as plain text; the translation of the
+/// first of them is what the spinner stands for.
+class _LineByLine extends StatelessWidget {
+  final List<SentencePair> pairs;
+  final List<String> remaining;
+  final bool translating;
+  final TextStyle sourceStyle;
+
+  const _LineByLine({
+    required this.pairs,
+    required this.remaining,
+    required this.translating,
+    required this.sourceStyle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final translationStyle = sourceStyle.copyWith(
+      fontSize: sourceStyle.fontSize! * 0.95,
+      color: context.colors.primary,
+    );
+    final next = translating && remaining.isNotEmpty ? remaining.first : null;
+    final rest = next == null ? remaining : remaining.sublist(1);
+    final blocks = <List<Widget>>[
+      for (final pair in pairs)
+        [
+          SelectableText(pair.source, style: sourceStyle),
+          SelectableText(pair.translation, style: translationStyle),
+        ],
+      if (next != null)
+        [SelectableText(next, style: sourceStyle), const _TranslatingRow()],
+      if (rest.isNotEmpty) [SelectableText(rest.join(' '), style: sourceStyle)],
+    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SelectableText(
-          result.translation,
-          style: TextStyle(
-            fontSize: 15,
-            height: 1.5,
-            color: scheme.onSurfaceVariant,
-          ),
-        ),
-        if (hasNote) ...[
-          const SizedBox(height: 6),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(Icons.lightbulb_outline, size: 13, color: scheme.onSurfaceVariant),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  note,
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.4,
-                    fontStyle: FontStyle.italic,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ],
-          ),
+        for (final (i, block) in blocks.indexed) ...[
+          if (i > 0) const SizedBox(height: 14),
+          for (final (j, line) in block.indexed) ...[
+            if (j > 0) const SizedBox(height: 2),
+            line,
+          ],
         ],
+      ],
+    );
+  }
+}
+
+/// What follows the source text in interleaved mode: the translation, unless
+/// [_LineByLine] already showed it, then the note and the re-translate button.
+class _InterleavedTranslation extends StatelessWidget {
+  final TranslationResult result;
+  final bool showText;
+  final bool showNotes;
+  final double fontSize;
+  final double lineHeight;
+  final Future<void> Function()? onRetranslate;
+
+  const _InterleavedTranslation({
+    required this.result,
+    required this.showText,
+    required this.showNotes,
+    required this.fontSize,
+    required this.lineHeight,
+    required this.onRetranslate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colors;
+    final note = result.note?.trim() ?? '';
+    final hasNote = showNotes && note.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (showText)
+          SelectableText(
+            result.translation,
+            style: TextStyle(
+              fontSize: fontSize * 0.95,
+              height: lineHeight,
+              color: scheme.primary,
+            ),
+          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (hasNote) ...[
+              Icon(
+                Icons.lightbulb_outline,
+                size: 13,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+            ],
+            Expanded(
+              child: hasNote
+                  ? Text(
+                      note,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        fontStyle: FontStyle.italic,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            if (onRetranslate case final retranslate?)
+              _retranslateButton(scheme, retranslate),
+          ],
+        ),
       ],
     );
   }
@@ -1530,7 +1968,8 @@ class _SideBySideTranslation extends StatelessWidget {
                   style: TextStyle(
                     fontSize: fontSize,
                     height: lineHeight,
-                    fontFamily: fontFamily.name,
+                    fontFamily: fontFamily.families.first,
+                    fontFamilyFallback: fontFamily.families,
                   ),
                 ),
               ),
@@ -1678,7 +2117,9 @@ class _BoxedTranslation extends StatelessWidget {
 
 /// Bottom sheet with typography and reading-mode controls.
 class _ReaderControlsSheet extends StatelessWidget {
-  const _ReaderControlsSheet();
+  final VoidCallback onClearTranslations;
+
+  const _ReaderControlsSheet({required this.onClearTranslations});
 
   @override
   Widget build(BuildContext context) {
@@ -1718,12 +2159,55 @@ class _ReaderControlsSheet extends StatelessWidget {
       ],
     );
 
-    return SafeArea(
-      child: SingleChildScrollView(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.7,
+    /// A labelled row of choices. The label gives way on narrow phones.
+    Widget choiceRow({
+      required IconData icon,
+      required String label,
+      required List<String> values,
+      required String selected,
+      required ValueChanged<String> onSelected,
+      required List<Widget> children,
+    }) => Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: colors.onSurfaceVariant),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              label,
+              style: texts.labelLarge,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
+          const SizedBox(width: 12),
+          ToggleButtons(
+            isSelected: [for (final v in values) v == selected],
+            onPressed: (i) => onSelected(values[i]),
+            borderRadius: BorderRadius.circular(10),
+            borderColor: colors.outlineVariant,
+            color: colors.onSurface,
+            fillColor: colors.primary.withValues(alpha: 0.18),
+            selectedColor: colors.primary,
+            constraints: const BoxConstraints(minHeight: 44, minWidth: 48),
+            children: children,
+          ),
+        ],
+      ),
+    );
+
+    Widget choice(String label, {TextStyle? style}) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Text(label, style: style),
+    );
+
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.8,
+        ),
+        child: SingleChildScrollView(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
             child: Column(
@@ -1770,158 +2254,86 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ),
                   chipLabel: state.margins.toStringAsFixed(0),
                 ),
-                const SizedBox(height: 10),
-                Row(
+                choiceRow(
+                  icon: Icons.font_download_rounded,
+                  label: 'Font',
+                  values: [for (final f in FontFamily.values) f.name],
+                  selected: state.fontFamily,
+                  onSelected: state.setFontFamily,
                   children: [
-                    Icon(
-                      Icons.font_download_rounded,
-                      size: 20,
-                      color: colors.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 12),
-                    Text('Font', style: texts.labelLarge),
-                    const SizedBox(width: 20),
-                    ToggleButtons(
-                      isSelected: [
-                        state.fontFamily == 'serif',
-                        state.fontFamily == 'sans',
-                      ],
-                      onPressed: (i) =>
-                          state.setFontFamily(i == 0 ? 'serif' : 'sans'),
-                      borderRadius: BorderRadius.circular(10),
-                      fillColor: colors.primary.withValues(alpha: 0.18),
-                      selectedColor: colors.primary,
-                      constraints: const BoxConstraints(
-                        minHeight: 38,
-                        minWidth: 44,
+                    for (final f in FontFamily.values)
+                      choice(
+                        f == FontFamily.serif ? 'Serif' : 'Sans',
+                        style: TextStyle(
+                          fontFamily: f.families.first,
+                          fontFamilyFallback: f.families,
+                        ),
                       ),
-                      children: const [
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text(
-                            'Serif',
-                            style: TextStyle(fontFamily: 'serif'),
-                          ),
-                        ),
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Sans'),
-                        ),
-                      ],
+                  ],
+                ),
+                choiceRow(
+                  icon: Icons.palette_rounded,
+                  label: 'Theme',
+                  values: const ['light', 'dark', 'sepia'],
+                  selected: state.readTheme,
+                  onSelected: state.setReadTheme,
+                  children: [choice('Light'), choice('Dark'), choice('Sepia')],
+                ),
+                choiceRow(
+                  icon: Icons.view_agenda_rounded,
+                  label: 'Pages',
+                  values: const ['single', 'double'],
+                  selected: state.pageView,
+                  onSelected: state.setPageView,
+                  children: [choice('Single'), choice('Two')],
+                ),
+                choiceRow(
+                  icon: Icons.translate_rounded,
+                  label: 'Bilingual view',
+                  values: const ['interleaved', 'sideBySide', 'off'],
+                  selected: state.bilingualMode,
+                  onSelected: state.setBilingualMode,
+                  children: const [
+                    Tooltip(
+                      message: 'Line by line',
+                      child: Icon(Icons.view_day_outlined, size: 18),
+                    ),
+                    Tooltip(
+                      message: 'Side by side',
+                      child: Icon(Icons.view_column_outlined, size: 18),
+                    ),
+                    Tooltip(
+                      message: 'Translation card',
+                      child: Icon(Icons.crop_16_9_rounded, size: 18),
                     ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.palette_rounded,
-                      size: 20,
-                      color: colors.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 12),
-                    Text('Theme', style: texts.labelLarge),
-                    const SizedBox(width: 20),
-                    ToggleButtons(
-                      isSelected: [
-                        state.readTheme == 'light',
-                        state.readTheme == 'dark',
-                        state.readTheme == 'sepia',
-                      ],
-                      onPressed: (i) =>
-                          state.setReadTheme(['light', 'dark', 'sepia'][i]),
-                      borderRadius: BorderRadius.circular(10),
-                      fillColor: colors.primary.withValues(alpha: 0.18),
-                      selectedColor: colors.primary,
-                      constraints: const BoxConstraints(
-                        minHeight: 38,
-                        minWidth: 44,
+                const Divider(height: 28),
+                choiceRow(
+                  icon: Icons.menu_book_rounded,
+                  label: 'Book type',
+                  values: [for (final k in BookKind.values) k.name],
+                  selected: state.bookKind.name,
+                  onSelected: (v) =>
+                      state.setBookKind(BookKind.values.byName(v)),
+                  children: const [
+                    Tooltip(
+                      message: 'Fiction: novels, stories, essays',
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 14),
+                        child: Text('ရသ'),
                       ),
-                      children: const [
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Light'),
-                        ),
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Dark'),
-                        ),
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Sepia'),
-                        ),
-                      ],
                     ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.view_agenda_rounded,
-                      size: 20,
-                      color: colors.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 12),
-                    Text('Layout', style: texts.labelLarge),
-                    const SizedBox(width: 20),
-                    ToggleButtons(
-                      isSelected: [
-                        state.pageView == 'single',
-                        state.pageView == 'double',
-                      ],
-                      onPressed: (i) =>
-                          state.setPageView(i == 0 ? 'single' : 'double'),
-                      borderRadius: BorderRadius.circular(10),
-                      fillColor: colors.primary.withValues(alpha: 0.18),
-                      selectedColor: colors.primary,
-                      constraints: const BoxConstraints(
-                        minHeight: 38,
-                        minWidth: 44,
+                    Tooltip(
+                      message: 'Non-fiction: textbooks, science, history',
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 14),
+                        child: Text('သုတ'),
                       ),
-                      children: const [
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Single'),
-                        ),
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Two'),
-                        ),
-                      ],
                     ),
                   ],
                 ),
-                Row(
-                  children: [
-                    const SizedBox(width: 4),
-                    const Icon(Icons.translate, size: 18),
-                    const SizedBox(width: 10),
-                    const Text('Bilingual view',
-                        style:
-                            TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                    const Spacer(),
-                    ToggleButtons(
-                      isSelected: [
-                        state.bilingualMode == 'off',
-                        state.bilingualMode == 'interleaved',
-                        state.bilingualMode == 'sideBySide',
-                      ],
-                      onPressed: (i) => state.setBilingualMode(
-                          ['off', 'interleaved', 'sideBySide'][i]),
-                      borderRadius: BorderRadius.circular(10),
-                      fillColor: colors.primary.withValues(alpha: 0.18),
-                      selectedColor: colors.primary,
-                      constraints:
-                          const BoxConstraints(minHeight: 38, minWidth: 44),
-                      children: const [
-                        Icon(Icons.close, size: 18),
-                        Icon(Icons.view_day_outlined, size: 18),
-                        Icon(Icons.view_column_outlined, size: 18),
-                      ],
-                    ),
-                  ],
-                ),
+                const TranslationStyleOptions(),
                 const Divider(height: 28),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1942,6 +2354,27 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ),
                   value: state.flaggedOnly,
                   onChanged: state.setFlaggedOnly,
+                ),
+                const Divider(height: 28),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Save translations'),
+                  subtitle: const Text(
+                    'Off: new translations are gone when you leave the chapter',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  value: state.saveTranslations,
+                  onChanged: state.setSaveTranslations,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Clear translations…'),
+                  subtitle: const Text(
+                    'This page, this chapter or the whole book',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  trailing: const Icon(Icons.delete_outline_rounded),
+                  onTap: onClearTranslations,
                 ),
               ],
             ),
