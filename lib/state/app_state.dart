@@ -226,7 +226,7 @@ class AppState extends ChangeNotifier {
       // Per-book translation extras: glossary masking rules and reading notes.
       _glossary = await repo.loadGlossary(book.id);
       _notes = await repo.loadNotes(book.id);
-      _bookKind = await repo.loadBookKind(book.id);
+      _bookKinds[book.id] = _bookKind = await repo.loadBookKind(book.id);
     } catch (e) {
       _parseError = e is BookParseException ? e.message : e.toString();
       _parsedBook = null;
@@ -539,6 +539,26 @@ class AppState extends ChangeNotifier {
   /// Whether the open book is ရသ (fiction) or သုတ (non-fiction).
   BookKind _bookKind = BookKind.fiction;
   BookKind get bookKind => _bookKind;
+
+  /// Book types of all books, so the library can show them without reading
+  /// preferences on every build. Filled lazily via [bookKindOf].
+  final Map<String, BookKind> _bookKinds = {};
+
+  /// The persisted book type of [bookId] (ရသ or သုတ); cached after the read.
+  Future<BookKind> bookKindOf(String bookId) async =>
+      _bookKinds[bookId] ??= await repo.loadBookKind(bookId);
+
+  /// Sets the book type of [book] from the library. Persists even when the
+  /// book is not open; if it is the open book, its translations change too.
+  Future<void> setBookKindFor(Book book, BookKind kind) async {
+    _bookKinds[book.id] = kind;
+    await repo.saveBookKind(book.id, kind);
+    if (book.id == _currentBook?.id) {
+      await setBookKind(kind);
+    } else {
+      notifyListeners();
+    }
+  }
 
   TranslationStyle _style = const TranslationStyle();
   TranslationStyle get translationStyle => _style;

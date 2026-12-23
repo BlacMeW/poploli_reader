@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import '../app.dart';
 import '../models/models.dart';
 import '../services/book_parser.dart';
+import '../services/style_rules.dart';
 import '../state/app_state.dart';
 import '../screens/reader_screen.dart';
 import '../screens/settings_screen.dart';
@@ -163,7 +164,7 @@ class _BookTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.read<AppState>();
+    final state = context.watch<AppState>();
     final colors = context.colors;
     final progress = book.lastReadProgress;
 
@@ -236,6 +237,30 @@ class _BookTile extends StatelessWidget {
                       Row(
                         children: [
                           _FormatBadge(format: book.format),
+                          const SizedBox(width: 8),
+                          _BookKindBadge(book: book),
+                          const SizedBox(width: 8),
+                          PopupMenuButton<BookKind>(
+                            tooltip: 'Book type',
+                            icon: Icon(
+                              Icons.more_horiz_rounded,
+                              size: 18,
+                              color: colors.onSurfaceVariant.withValues(alpha: 0.7),
+                            ),
+                            onSelected: (kind) =>
+                                state.setBookKindFor(book, kind),
+                            itemBuilder: (context) => [
+                              for (final kind in BookKind.values)
+                                PopupMenuItem(
+                                  value: kind,
+                                  child: Text(
+                                    kind == BookKind.fiction
+                                        ? 'ရသ · Fiction'
+                                        : 'သုတ · Non-fiction',
+                                  ),
+                                ),
+                            ],
+                          ),
                           if (progress > 0) ...[
                             const SizedBox(width: 8),
                             Expanded(
@@ -371,6 +396,76 @@ class _BookCover extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// The book's translation type (ရသ or သုတ), read from the persisted
+/// preference. Tapping it opens the same choices as the popup menu.
+class _BookKindBadge extends StatelessWidget {
+  final Book book;
+
+  const _BookKindBadge({required this.book});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final state = context.read<AppState>();
+    return FutureBuilder<BookKind>(
+      future: state.bookKindOf(book.id),
+      builder: (context, snapshot) {
+        final kind = snapshot.data ?? BookKind.fiction;
+        return Tooltip(
+          message: 'Translation type: ${kind == BookKind.fiction ? 'ရသ (fiction)' : 'သုတ (non-fiction)'}',
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => _pickKind(context, state, kind),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: colors.tertiary.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                kind == BookKind.fiction ? 'ရသ' : 'သုတ',
+                style: context.texts.labelSmall?.copyWith(
+                  color: colors.tertiary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _pickKind(
+    BuildContext context,
+    AppState state,
+    BookKind current,
+  ) async {
+    final kind = await showDialog<BookKind>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Book type'),
+        children: [
+          for (final k in BookKind.values)
+            RadioListTile<BookKind>(
+              value: k,
+              groupValue: current,
+              title: Text(
+                k == BookKind.fiction
+                    ? 'ရသ · Fiction'
+                    : 'သုတ · Non-fiction',
+              ),
+              onChanged: (value) => Navigator.of(ctx).pop(value),
+            ),
+        ],
+      ),
+    );
+    if (kind != null && kind != current) {
+      await state.setBookKindFor(book, kind);
+    }
   }
 }
 
