@@ -840,11 +840,17 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           children: [
                             Row(
                               children: [
+                                Icon(
+                                  Icons.translate_rounded,
+                                  size: 14,
+                                  color: context.colors.primary,
+                                ),
+                                const SizedBox(width: 4),
                                 Expanded(
                                   child: Text(
-                                    state.translationDoneParagraphs > 0 &&
-                                            state.translationTotalParagraphs > 0
-                                        ? '${state.translationDoneParagraphs}/${state.translationTotalParagraphs} paragraphs'
+                                    state.hasChunkProgress
+                                        ? 'Chunk ${state.translationChunkIndex}/${state.translationChunkTotal} · '
+                                          '${state.translationDoneParagraphs}/${state.translationTotalParagraphs} paragraphs'
                                         : (state.translationProgress ?? 'Translating...'),
                                     style: context.texts.bodySmall,
                                     maxLines: 1,
@@ -865,13 +871,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
                               ],
                             ),
                             const SizedBox(height: 4),
-                            LinearProgressIndicator(
-                              value: state.translationTotalParagraphs > 0
-                                  ? state.translationDoneParagraphs /
-                                      state.translationTotalParagraphs
-                                  : null,
-                              minHeight: 3,
-                            ),
+                            if (state.hasChunkProgress)
+                              // Segmented bar: one segment per chunk, each
+                              // segment itself shows paragraph progress so the
+                              // chapter-splitting is visible at a glance.
+                              _ChunkProgressBar(state: state)
+                            else
+                              LinearProgressIndicator(
+                                minHeight: 3,
+                              ),
                           ],
                         ),
                       ),
@@ -1122,6 +1130,53 @@ class _ChapterEndNav extends StatelessWidget {
   }
 }
 
+/// Segmented progress bar: one segment per translation chunk. Completed
+/// chunks are solid, the in-flight chunk animates, pending chunks stay
+/// faint — making the chunk-by-chunk split visible while translating.
+class _ChunkProgressBar extends StatelessWidget {
+  final AppState state;
+
+  const _ChunkProgressBar({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final total = state.translationChunkTotal;
+    final current = state.translationChunkIndex;
+    return SizedBox(
+      height: 4,
+      child: Row(
+        children: [
+          for (var i = 0; i < total; i++) ...[
+            if (i > 0) const SizedBox(width: 2),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: _buildSegment(context, scheme, i + 1, current),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegment(BuildContext context, ColorScheme scheme, int index, int current) {
+    if (index < current) {
+      return ColoredBox(color: scheme.primary);
+    }
+    if (index == current) {
+      // Intra-chunk progress isn't exposed, so show a fixed partial fill
+      // plus the animated indicator track for a subtle "in flight" feel.
+      return ColoredBox(
+        color: scheme.primary,
+        child: Opacity(opacity: 0.45, child: const LinearProgressIndicator()),
+      );
+    }
+    return ColoredBox(color: scheme.primary.withValues(alpha: 0.15));
+  }
+}
+
 /// One paragraph of the original text with its translation bubble,
 /// loading/error states, tap-to-translate and ask-AI affordances.
 class _ParagraphView extends StatelessWidget {
@@ -1149,6 +1204,14 @@ class _ParagraphView extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final isLoading = state.loadingParagraphs.contains(paragraphId);
+    // While a chapter translation runs, every remaining paragraph is marked
+    // as loading; only the ones in the chunk currently in flight get a
+    // spinner so the chunk-by-chunk progress is visible in the text.
+    final showSpinner = isLoading && state.currentChunkParagraphs.contains(
+      paragraphId,
+    );
+    final showQueued =
+        isLoading && !showSpinner && state.translating;
     final error = state.errorFor(paragraphId);
     final result = state.chapterTranslations[paragraphId];
     final showNotes = state.showNotes;
@@ -1172,7 +1235,7 @@ class _ParagraphView extends StatelessWidget {
                 fontFamily: fontFamily.name,
               ),
             ),
-            if (isLoading)
+            if (showSpinner)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Row(
@@ -1188,6 +1251,27 @@ class _ParagraphView extends StatelessWidget {
                     const SizedBox(width: 8),
                     Text(
                       'Translating…',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else if (showQueued)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.hourglass_empty_rounded,
+                      size: 13,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Queued…',
                       style: TextStyle(
                         fontSize: 13,
                         color: scheme.onSurfaceVariant,

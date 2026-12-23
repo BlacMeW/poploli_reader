@@ -399,6 +399,21 @@ class AppState extends ChangeNotifier {
   int _translationDoneParagraphs = 0;
   int _translationTotalParagraphs = 0;
 
+  /// Chunk-level progress: which chunk of the chapter is in flight.
+  int _translationChunkIndex = 0;
+  int _translationChunkTotal = 0;
+  int _translationChunkSize = 0;
+  int get translationChunkIndex => _translationChunkIndex;
+  int get translationChunkTotal => _translationChunkTotal;
+  int get translationChunkSize => _translationChunkSize;
+  bool get hasChunkProgress => _translationChunkTotal > 0;
+
+  /// Paragraph ids of the chunk currently being translated (shown with a
+  /// spinner); queued paragraphs from later chunks show a calm "queued"
+  /// marker instead so the chunk split is visible in the reading flow.
+  Set<String> _currentChunkParagraphs = const <String>{};
+  Set<String> get currentChunkParagraphs => _currentChunkParagraphs;
+
   /// Glossary masking rules for the current book (client-side substitution).
   Glossary _glossary = Glossary.empty;
   Glossary get glossary => _glossary;
@@ -653,13 +668,17 @@ class AppState extends ChangeNotifier {
     final chunks = _buildChunks(pending.entries.toList());
     String? contextTail;
     try {
+      _translationChunkTotal = chunks.length;
       for (var i = 0; i < chunks.length; i++) {
         if (_translationCancelled) break;
 
         final chunk = chunks[i];
+        _translationChunkIndex = i + 1;
+        _translationChunkSize = chunk.length;
+        _currentChunkParagraphs = chunk.keys.toSet();
         _translationProgress =
-            'Translating chunk ${i + 1}/${chunks.length} · '
-            '$_translationDoneParagraphs/$_translationTotalParagraphs paragraphs';
+            'Chunk $_translationChunkIndex/$_translationChunkTotal · '
+            '$_translationDoneParagraphs/$_translationTotalParagraphs paragraphs done';
         notifyListeners();
 
         // Send glossary-masked sources so the model keeps placeholders and
@@ -714,6 +733,7 @@ class AppState extends ChangeNotifier {
             }
           }
           _translationDoneParagraphs += chunk.length;
+          _translationChunkSize = 0;
           contextTail = _contextTailFrom(results);
           // The model may omit paragraphs even when the call succeeded.
           // Surface those explicitly instead of leaving them silently
@@ -766,6 +786,10 @@ class AppState extends ChangeNotifier {
       _translationProgress = null;
       _translationDoneParagraphs = 0;
       _translationTotalParagraphs = 0;
+      _translationChunkIndex = 0;
+      _translationChunkTotal = 0;
+      _translationChunkSize = 0;
+      _currentChunkParagraphs = const <String>{};
       _translating = false;
       notifyListeners();
     }
