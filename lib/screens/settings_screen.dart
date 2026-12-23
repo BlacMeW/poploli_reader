@@ -6,6 +6,20 @@ import '../models/models.dart';
 import '../services/llm_client.dart';
 import '../state/app_state.dart';
 
+/// Subtle hairline used to separate rows inside settings cards.
+const Color _hairlineDivider = Color(0x0FFFFFFF); // onSurface @ 6% white
+
+/// Shared style for the secondary action buttons (Test connection /
+/// Fetch models) so both stay visually in sync.
+ButtonStyle _actionButtonStyle(ColorScheme colors) {
+  return OutlinedButton.styleFrom(
+    padding: const EdgeInsets.symmetric(vertical: 14),
+    side: BorderSide(color: colors.outlineVariant),
+    foregroundColor: colors.onSurface,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+  );
+}
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -213,14 +227,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               )
                             : const Icon(Icons.wifi_tethering_rounded, size: 18),
                         label: Text(_testing ? 'Testing…' : 'Test connection'),
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          side: BorderSide(color: colors.outlineVariant),
-                          foregroundColor: colors.onSurface,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
+                        style: _actionButtonStyle(colors),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -240,14 +247,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           _fetchingModels ? 'Fetching…' : 'Fetch models',
                           overflow: TextOverflow.ellipsis,
                         ),
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          side: BorderSide(color: colors.outlineVariant),
-                          foregroundColor: colors.onSurface,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
+                        style: _actionButtonStyle(colors),
                       ),
                     ),
                   ],
@@ -336,9 +336,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               children: [
                 _FontSizeRow(value: state.fontSize),
-                Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                Divider(height: 1, color: _hairlineDivider),
                 _LineHeightRow(value: state.lineHeight),
-                Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                Divider(height: 1, color: _hairlineDivider),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Serif font'),
@@ -348,7 +348,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     v ? FontFamily.serif.name : FontFamily.sans.name,
                   ),
                 ),
-                Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                Divider(height: 1, color: _hairlineDivider),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Show grammar notes'),
@@ -356,7 +356,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   value: state.showNotes,
                   onChanged: state.setShowNotes,
                 ),
-                Divider(height: 1, color: colors.onSurface.withValues(alpha: 0.06)),
+                Divider(height: 1, color: _hairlineDivider),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Auto-translate current page'),
@@ -488,7 +488,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       showDragHandle: true,
       builder: (sheetContext) {
-        final colors = Theme.of(sheetContext).colorScheme;
+        final colors = sheetContext.colors;
         return SafeArea(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -498,7 +498,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
                 child: Text(
                   'Available models (${models.length})',
-                  style: Theme.of(sheetContext).textTheme.titleMedium,
+                  style: sheetContext.texts.titleMedium,
                 ),
               ),
               Flexible(

@@ -84,7 +84,7 @@ class LibraryScreen extends StatelessWidget {
       ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _importBook(context, state),
-        icon: const Icon(Icons.add),
+        icon: const Icon(Icons.add_rounded),
         label: const Text('Import book'),
       ),
       body: !state.libraryLoaded
@@ -92,9 +92,9 @@ class LibraryScreen extends StatelessWidget {
           : books.isEmpty
               ? _EmptyLibrary(onImport: () => _importBook(context, state))
               : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
                   itemCount: books.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  separatorBuilder: (_, _) => const SizedBox(height: 12),
                   itemBuilder: (context, i) => _BookTile(book: books[i]),
                 ),
     );
@@ -203,6 +203,7 @@ class _BookTile extends StatelessWidget {
       child: Card(
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
+          hoverColor: colors.onSurface.withValues(alpha: 0.04),
           onTap: () => _openBook(context, state, book),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -219,7 +220,7 @@ class _BookTile extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: context.texts.titleSmall
-                            ?.copyWith(fontWeight: FontWeight.w600),
+                            ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                       if (book.author != null && book.author!.isNotEmpty) ...[
                         const SizedBox(height: 2),
@@ -239,12 +240,15 @@ class _BookTile extends StatelessWidget {
                             const SizedBox(width: 8),
                             Expanded(
                               child: ClipRRect(
-                                borderRadius: BorderRadius.circular(4),
+                                borderRadius: BorderRadius.circular(999),
                                 child: LinearProgressIndicator(
                                   value: progress,
-                                  minHeight: 4,
+                                  minHeight: 5,
                                   backgroundColor:
-                                      colors.onSurface.withValues(alpha: 0.08),
+                                      colors.primary.withValues(alpha: 0.15),
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    colors.primary,
+                                  ),
                                 ),
                               ),
                             ),
@@ -263,9 +267,17 @@ class _BookTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  color: colors.onSurfaceVariant.withValues(alpha: 0.6),
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: colors.onSurface.withValues(alpha: 0.05),
+                  ),
+                  child: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: colors.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
                 ),
               ],
             ),
@@ -299,6 +311,7 @@ class _BookCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
       width: 46,
       height: 62,
@@ -312,13 +325,50 @@ class _BookCover extends StatelessWidget {
             colors.primary.withValues(alpha: 0.55),
           ],
         ),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: isDark ? 0.10 : 0.24),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: colors.primary.withValues(alpha: isDark ? 0.28 : 0.30),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
       ),
-      child: Icon(
-        book.format == BookFormat.epub
-            ? Icons.menu_book_rounded
-            : Icons.description_rounded,
-        color: Colors.white,
-        size: 24,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Spine highlight strip along the left edge.
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Container(
+                width: 4,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.35),
+                      Colors.white.withValues(alpha: 0.08),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Center(
+              child: Icon(
+                book.format == BookFormat.epub
+                    ? Icons.menu_book_rounded
+                    : Icons.description_rounded,
+                color: Colors.white,
+                size: 24,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -333,15 +383,15 @@ class _FormatBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
       decoration: BoxDecoration(
-        color: colors.secondaryContainer.withValues(alpha: 0.5),
+        color: colors.primary.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Text(
         format == BookFormat.epub ? 'EPUB' : 'TXT',
         style: context.texts.labelSmall?.copyWith(
-          color: colors.onSecondaryContainer,
+          color: colors.primary,
           fontWeight: FontWeight.w700,
           letterSpacing: 0.5,
         ),

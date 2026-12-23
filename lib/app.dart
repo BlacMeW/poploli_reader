@@ -6,11 +6,11 @@ import 'state/app_state.dart';
 
 /// Central design tokens so screens stay visually consistent.
 abstract final class AppColors {
-  static const seed = Color(0xFF7C6CF0);
-  static const darkScaffold = Color(0xFF121014);
-  static const surface = Color(0xFF1C1922);
-  static const surfaceBright = Color(0xFF2A2534);
-  static const lightScaffold = Color(0xFFFBFAFD);
+  static const seed = Color(0xFF2BB8A5); // teal
+  static const darkScaffold = Color(0xFF0F1615);
+  static const surface = Color(0xFF182220);
+  static const surfaceBright = Color(0xFF22302E);
+  static const lightScaffold = Color(0xFFF7FBFA);
   static const hairline = Color(0x14FFFFFF); // white @ 8%
 }
 
@@ -79,7 +79,12 @@ class PoploliApp extends StatelessWidget {
       cardTheme: CardThemeData(
         color: isDark ? AppColors.surface : Colors.white,
         elevation: 0,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: isDark
+              ? const BorderSide(color: AppColors.hairline)
+              : BorderSide.none,
+        ),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: isDark ? AppColors.surface : Colors.white,
@@ -117,6 +122,22 @@ class PoploliApp extends StatelessWidget {
       chipTheme: ChipThemeData(
         side: BorderSide.none,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: isDark ? AppColors.surfaceBright : const Color(0xFF322F3B),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        textStyle: GoogleFonts.inter(fontSize: 12, color: Colors.white),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      ),
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: AppColors.seed,
+        foregroundColor: Colors.white,
+        elevation: 2,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
       ),
     );
   }
