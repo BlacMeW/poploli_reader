@@ -414,6 +414,18 @@ class AppState extends ChangeNotifier {
   Set<String> _currentChunkParagraphs = const <String>{};
   Set<String> get currentChunkParagraphs => _currentChunkParagraphs;
 
+  /// Effective chunking limits for the running translation. These start at
+  /// the user's configured values but shrink automatically when the provider
+  /// rejects prompts as too long (small-context local models), then reset at
+  /// the start of each chapter translation.
+  int _effectiveChunkBudget = 4000;
+  int _effectiveChunkMaxParagraphs = 4;
+  bool _effectiveContext = true;
+
+  /// Below this effective budget the memory/context tail is dropped from
+  /// prompts too, since that overhead alone can exceed a tiny model's window.
+  static const int _shrinkContextFloor = 1500;
+
   /// Glossary masking rules for the current book (client-side substitution).
   Glossary _glossary = Glossary.empty;
   Glossary get glossary => _glossary;
@@ -515,7 +527,12 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       return result;
     } catch (e) {
-      _paragraphErrors[paragraphId] = e.toString();
+      _paragraphErrors[paragraphId] = _isContextOverflow(e)
+          ? 'This paragraph is longer than the AI model\'s context window, '
+              'so it cannot be translated as one piece. Try a model with a '
+              'larger context, or split the paragraph into shorter sentences '
+              'in the book file.'
+          : e.toString();
       notifyListeners();
       rethrow;
     } finally {
@@ -590,10 +607,10 @@ class AppState extends ChangeNotifier {
     var current = <String, String>{};
     var currentChars = 0;
     for (final entry in entries) {
-      final isOversized = entry.value.length > _translationCharBudget;
-      final wouldOverflow = currentChars + entry.value.length >
-          _translationCharBudget;
-      final tooMany = current.length >= _maxChunkParagraphs;
+      final isOversized = entry.value.length > _effectiveChunkBudget;
+      final wouldOverflow =
+          currentChars + entry.value.length > _effectiveChunkBudget;
+      final tooMany = current.length >= _effectiveChunkMaxParagraphs;
       if (current.isNotEmpty && (isOversized || wouldOverflow || tooMany)) {
         chunks.add(current);
         current = <String, String>{};
@@ -605,6 +622,17 @@ class AppState extends ChangeNotifier {
     if (current.isNotEmpty) chunks.add(current);
     return chunks;
   }
+
+  /// True when the provider rejected the request because the prompt exceeds
+  /// the model's context window (e.g. "Prompt is too long: 14820 tokens >
+  /// 8192 maximum context"). Retrying unchanged cannot help; the fix is to
+  /// send fewer characters, so the chunker halves its budget and retries.
+  static bool _isContextOverflow(Object? e) =>
+      e is LlmException &&
+      RegExp(
+        r'too long|maximum context|context length|context window',
+        caseSensitive: false,
+      ).hasMatch(e.message);
 
   /// Translate many paragraphs at once (batch mode / auto-translate).
   ///
@@ -631,6 +659,12 @@ class AppState extends ChangeNotifier {
     }
     if (pending.isEmpty) return;
 
+    // Start each chapter run at the user's configured limits; the overflow
+    // handler below may shrink them mid-run.
+    _effectiveChunkBudget = _translationCharBudget;
+    _effectiveChunkMaxParagraphs = _maxChunkParagraphs;
+    _effectiveContext = true;
+
     for (final id in pending.keys) {
       _loadingParagraphs.add(id);
     }
@@ -642,6 +676,8 @@ class AppState extends ChangeNotifier {
 
     // Book memory: notes + previously translated paragraphs of this chapter
     // give the model context for consistent terminology across the whole run.
+    // Dropped automatically if the effective budget shrinks too far, since
+    // ~4.5k chars of memory alone can overflow a small-context model.
     var firstPending = paragraphIds.length;
     for (var i = 0; i < paragraphIds.length; i++) {
       if (pending.containsKey(paragraphIds[i])) {
@@ -657,7 +693,8 @@ class AppState extends ChangeNotifier {
     final (memoryInstruction, memoryReference) =
         memoryBlock(notes: _notes, previous: previous);
     String? memoryContext;
-    if (memoryInstruction.isNotEmpty || memoryReference.isNotEmpty) {
+    if (_effectiveContext &&
+        (memoryInstruction.isNotEmpty || memoryReference.isNotEmpty)) {
       final parts = <String>[
         if (memoryInstruction.isNotEmpty) memoryInstruction,
         if (memoryReference.isNotEmpty) memoryReference,
@@ -694,9 +731,13 @@ class AppState extends ChangeNotifier {
         // Call the model, retrying with a short backoff on transient
         // failures. Local providers (Ollama/oMLX) often need a moment
         // after a 5xx or a busy scheduler, so an immediate retry tends to
-        // fail the same way.
+        // fail the same way. Context-overflow errors (HTTP 400 "prompt is
+        // too long") are different: no amount of waiting helps, the only
+        // fix is to send less text, so we stop retrying this chunk and let
+        // the split logic below re-chunk it smaller.
         Map<String, TranslationResult>? results;
         Object? lastError;
+        var overflow = false;
         for (var attempt = 0; attempt < 3; attempt++) {
           if (_translationCancelled) break;
           try {
@@ -704,14 +745,22 @@ class AppState extends ChangeNotifier {
               config: _llmConfig,
               paragraphs: maskedChunk,
               includeNotes: _showNotes,
-              context: [memoryContext, contextTail]
+              context: [
+                if (_effectiveContext) memoryContext,
+                if (_effectiveContext) contextTail,
+              ]
                   .where((c) => c != null && c.isNotEmpty)
                   .join('\n\n'),
             );
             lastError = null;
+            overflow = false;
             break;
           } catch (e) {
             lastError = e;
+            if (_isContextOverflow(e)) {
+              overflow = true;
+              break; // Retrying the same size cannot succeed.
+            }
             if (attempt < 2) {
               _translationProgress =
                   'Retry ${attempt + 1}/2 in ${attempt + 1}s · '
@@ -720,6 +769,40 @@ class AppState extends ChangeNotifier {
               await Future.delayed(Duration(seconds: attempt + 1));
             }
           }
+        }
+
+        if (overflow) {
+          if (chunk.length > 1) {
+            // The model rejected this chunk size. Halve the budget and
+            // re-split: the sub-chunks go back at the front of the queue
+            // so this chapter still translates, just in smaller pieces.
+            _effectiveChunkBudget = (_effectiveChunkBudget / 2)
+                .floor()
+                .clamp(300, _translationCharBudget);
+            if (_effectiveChunkBudget == _translationCharBudget) {
+              // Already at the floor and still too long: keep the
+              // per-chunk paragraph cap as the only remaining lever.
+              _effectiveChunkMaxParagraphs =
+                  (_effectiveChunkMaxParagraphs / 2).floor().clamp(1, 99);
+            }
+            _effectiveContext = _effectiveChunkBudget >= _shrinkContextFloor;
+            final smaller = _buildChunks(chunk.entries.toList());
+            chunks.removeAt(i);
+            chunks.insertAll(i, smaller);
+            _translationChunkTotal += smaller.length - 1;
+            notifyListeners();
+            continue;
+          }
+          // A single paragraph larger than the model's whole context
+          // window: nothing we can split, so explain how to work around.
+          for (final id in chunk.keys) {
+            _paragraphErrors[id] =
+                'This paragraph is longer than the AI model\'s context '
+                'window, so it cannot be translated as one piece. Try a '
+                'model with a larger context, or split the paragraph into '
+                'shorter sentences in the book file.';
+          }
+          continue;
         }
 
         if (results != null) {
@@ -913,7 +996,14 @@ class AppState extends ChangeNotifier {
       final chapterTexts = [
         for (final c in book.chapters) c.paragraphs,
       ];
-      final excerpts = notesExcerpts(chapterTexts);
+      var excerpts = notesExcerpts(chapterTexts);
+      // Small local models often have only ~8k tokens of context; cap the
+      // combined excerpt text so the drafting prompt can't overflow it.
+      if (excerpts.fold<int>(0, (n, s) => n + s.length) > 3000) {
+        excerpts = [
+          excerpts.join('\n\n').substring(0, 3000).replaceAll('\n\n', '\n'),
+        ];
+      }
       final prompt = notesDraftPrompt(
         title: book.title,
         targetLang: _llmConfig.targetLanguageName,
