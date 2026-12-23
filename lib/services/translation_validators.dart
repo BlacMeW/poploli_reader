@@ -15,6 +15,7 @@ enum Issue {
   untranslated('Still in the source language'),
   repetition('Repeats itself (generation loop)'),
   glossaryMismatch('Glossary placeholders do not match the source'),
+  numberMismatch('Numbers do not match the source'),
   paragraphSplit('Split into more than one paragraph'),
   tooShort('Much shorter than the source (truncated?)'),
   termInconsistency('Term translated inconsistently across paragraphs'),
@@ -237,6 +238,32 @@ bool tokensMatch(String source, String output) {
   return true;
 }
 
+/// Models sometimes drop or change numbers in a translation. Word order of
+/// the numbers varies across languages, so only the multiset of digit runs
+/// is compared. Glossary masks (`{g0}`…) and addresses (ISBN/DOI/URL) are
+/// stripped first: they carry digits of their own that are not part of the
+/// prose.
+bool numbersMatch(String source, String output) {
+  Map<String, int> counts(String s) {
+    final m = <String, int>{};
+    for (final t in RegExp(r'\d+').allMatches(
+        s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' '))) {
+      m[t.group(0)!] = (m[t.group(0)!] ?? 0) + 1;
+    }
+    return m;
+  }
+
+  final a = counts(source), b = counts(output);
+  // A source paragraph without numbers has nothing to verify against;
+  // digits the model adds (footnote refs etc.) are not a mismatch.
+  if (a.isEmpty) return true;
+  if (a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (b[e.key] != e.value) return false;
+  }
+  return true;
+}
+
 final _blockTag = RegExp(r'</?(p|div|br|h[1-6]|li)\b', caseSensitive: false);
 
 bool isSplit(String source, String output) {
@@ -286,6 +313,7 @@ List<Issue> validate({
     if (isUntranslated(source, output, targetLang)) Issue.untranslated,
     if (isRepetitive(source, output)) Issue.repetition,
     if (!tokensMatch(source, output)) Issue.glossaryMismatch,
+    if (!numbersMatch(source, output)) Issue.numberMismatch,
     if (isSplit(source, output)) Issue.paragraphSplit,
     if (isTooShort(source, output, targetLang)) Issue.tooShort,
     if (hasForeignScript(source, output, targetLang)) Issue.foreignScript,

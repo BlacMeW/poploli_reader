@@ -115,4 +115,71 @@ void main() {
       expect(flagged, {2});
     });
   });
+
+  group('numbersMatch', () {
+    test('identical numbers match', () {
+      expect(numbersMatch('The price is 12 dollars.', 'The price is 12 dollars.'), isTrue);
+    });
+
+    test('changed number is a mismatch', () {
+      expect(numbersMatch('The price is 12 dollars.', 'The price is 2 dollars.'), isFalse);
+    });
+
+    test('dropped number is a mismatch', () {
+      expect(numbersMatch('It cost 12 dollars.', 'It cost dollars.'), isFalse);
+    });
+
+    test('reordered numbers still match (multiset comparison)', () {
+      // Word order varies across languages, so only the counts per number
+      // matter, not where they appear.
+      expect(numbersMatch('A 1 B 2', 'B 2 A 1'), isTrue);
+    });
+
+    test('repeated numbers are counted per occurrence', () {
+      expect(numbersMatch('2 and 2', '2 and 3'), isFalse);
+      expect(numbersMatch('2 and 2', '2 later 2'), isTrue);
+    });
+
+    test('glossary mask digits do not cause a mismatch', () {
+      // {g0}/{g1} masks contain digits that change when glossary entries
+      // are applied; they are stripped before counting.
+      expect(numbersMatch('She left {g0} with {g1}.', 'She left {g1} with {g0}.'), isTrue);
+    });
+
+    test('ISBN and URL digits are excluded', () {
+      expect(
+        numbersMatch('ISBN: 978-0-306-40615-7 see https://example.com/x', 'See the book.'),
+        isTrue,
+      );
+    });
+
+    test('source without numbers always matches', () {
+      expect(numbersMatch('No digits here at all.', 'No digits here at all.'), isTrue);
+      expect(numbersMatch('No digits here at all.', 'Output with 7.'), isTrue);
+    });
+  });
+
+  group('validate', () {
+    test('blank output is reported as empty', () {
+      expect(validate(source: 'Any text here.', output: '   '), [Issue.empty]);
+    });
+
+    test('number mismatch is flagged', () {
+      // Same-language pair with modest rewording so the untranslated and
+      // tooShort checks stay quiet; only the digits differ.
+      final issues = validate(
+        source: 'The tower was completed in the year 1308 after three years of work.',
+        output: 'The tower was finished in 1208 after four years of labour.',
+      );
+      expect(issues, contains(Issue.numberMismatch));
+    });
+
+    test('matching numbers are not flagged', () {
+      final issues = validate(
+        source: 'The tower was completed in the year 1308 after three years of work.',
+        output: 'The tower was completed in 1308 after three years of work.',
+      );
+      expect(issues, isNot(contains(Issue.numberMismatch)));
+    });
+  });
 }
