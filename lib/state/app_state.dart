@@ -485,6 +485,12 @@ class AppState extends ChangeNotifier {
   List<Issue> issuesFor(String paragraphId) =>
       _paragraphIssues[paragraphId] ?? const [];
 
+  /// Automatic second chances used per paragraph. The validator can flag an
+  /// empty/untranslated/repetitive result; such paragraphs get exactly one
+  /// automatic re-translation with an augmented prompt. Manual retries stay
+  /// unlimited — this counter only caps the *automatic* retry.
+  final Map<String, int> _autoRetries = <String, int>{};
+
   /// When true, bilingual view hides paragraphs without a flag.
   bool _flaggedOnly = false;
   bool get flaggedOnly => _flaggedOnly;
@@ -644,13 +650,18 @@ class AppState extends ChangeNotifier {
 
   static bool _never() => false;
 
-  /// Translates [text] one sentence per request and shows each sentence as
-  /// soon as it arrives (see [partialFor]). When the last one is in, the
-  /// whole paragraph is validated and stored.
+  /// Translates [text] sentence-by-sentence into `_partials[id]` so the reader
+  /// can render completed sentences while later ones are still in flight.
   ///
   /// Returns false when it ended early: [stopped] turned true, or the chapter
   /// or the settings changed. Throws when a sentence fails; the sentences
   /// before it are kept, so a retry continues from there.
+  ///
+  /// After the pass, the result is validated; if the paragraph is flagged and
+  /// its one automatic retry is still available, it is translated again with a
+  /// quality hint describing the problems found. Manual retries in
+  /// [retranslateParagraph] stay unlimited — this only adds a single automatic
+  /// second chance.
   Future<bool> _translateSentences(
     String id,
     String text,
@@ -661,40 +672,74 @@ class AppState extends ChangeNotifier {
     final chapterMap = _chapterTranslations;
     final sources = splitSentences(text);
     if (sources.isEmpty) return false;
-    final partial = _partials.putIfAbsent(
+    var partial = _partials.putIfAbsent(
       id,
       () => _PartialTranslation(sources, _glossary),
     );
-    final done = partial.replies;
 
-    while (done.length < sources.length) {
-      if (stopped()) return false;
-      final at = done.length;
-      final result = await _translateSentence(
-        id,
-        partial.masked[at].text,
-        _buildMemoryContext(
-          chapterParagraphs,
-          _parseParagraphIndex(id) ?? 0,
-          before: _sentencesBefore(partial),
-        ),
-        stopped: stopped,
-        onRetry: onRetry,
-      );
-      if (result == null || !identical(chapterMap, _chapterTranslations)) {
-        return false;
+    Future<bool> runPass(String? retryHint) async {
+      final done = partial.replies;
+      while (done.length < sources.length) {
+        if (stopped()) return false;
+        final at = done.length;
+        final result = await _translateSentence(
+          id,
+          partial.masked[at].text,
+          _buildMemoryContext(
+            chapterParagraphs,
+            _parseParagraphIndex(id) ?? 0,
+            before: _sentencesBefore(partial),
+            retryHint: retryHint,
+          ),
+          stopped: stopped,
+          onRetry: onRetry,
+        );
+        if (result == null || !identical(chapterMap, _chapterTranslations)) {
+          return false;
+        }
+        if (!identical(partial, _partials[id])) return false;
+        // A stopped run and the one that replaced it can both be waiting for
+        // the same sentence; the first reply counts.
+        if (done.length == at) {
+          done.add(result);
+          notifyListeners();
+        }
       }
-      if (!identical(partial, _partials[id])) return false;
-      // A stopped run and the one that replaced it can both be waiting for
-      // the same sentence; the first reply counts.
-      if (done.length == at) {
-        done.add(result);
-        notifyListeners();
-      }
+      return true;
     }
 
+    if (!await runPass(null)) {
+      // Keep the partial in place: a run that replaced this one (e.g. after
+      // cancel) owns the same _PartialTranslation and must continue from it.
+      return false;
+    }
+
+    final issues = _applyValidation(id, partial);
+    if (issues.isEmpty) {
+      _autoRetries.remove(id);
+    } else if ((_autoRetries[id] ?? 0) == 0 &&
+        !stopped() &&
+        identical(chapterMap, _chapterTranslations)) {
+      // One automatic retry with a quality hint. The flagged result already
+      // stored stays visible while the retry runs; only a successful second
+      // pass replaces it.
+      _autoRetries[id] = (_autoRetries[id] ?? 0) + 1;
+      _partials.remove(id);
+      partial = _PartialTranslation(sources, _glossary);
+      _partials[id] = partial;
+      final hint = 'The previous translation of this paragraph was flagged '
+          '(${issues.map((i) => i.label).join(', ')}). '
+          'Produce a complete, correct translation in the target language — '
+          'do not copy or repeat the source text.';
+      if (!await runPass(hint)) {
+        if (identical(partial, _partials[id])) _partials.remove(id);
+        return false;
+      }
+      if (_applyValidation(id, partial).isEmpty) {
+        _autoRetries.remove(id);
+      }
+    }
     _partials.remove(id);
-    _applyValidation(id, partial);
     notifyListeners();
     return true;
   }
@@ -782,11 +827,13 @@ class AppState extends ChangeNotifier {
   /// Validate the model's replies against the masked source, then store the
   /// paragraph with its glossary terms restored. Flags the paragraph when the
   /// validator finds issues; a clean result clears any previous flag.
-  void _applyValidation(String paragraphId, _PartialTranslation partial) {
+  ///
+  /// Returns the issues found (empty when the result is clean).
+  List<Issue> _applyValidation(String paragraphId, _PartialTranslation partial) {
     final issues = validate(
       source: partial.masked.map((m) => m.text).join(' '),
       output: _joinSentences(partial.replies.map((r) => r.translation.trim())),
-      targetLang: _llmConfig.targetLanguageName,
+      targetLang: _targetIsoCode(),
     );
     if (issues.isEmpty) {
       _flaggedParagraphs.remove(paragraphId);
@@ -797,6 +844,7 @@ class AppState extends ChangeNotifier {
     }
     _chapterTranslations[paragraphId] = _assemble(paragraphId, partial);
     _persistFlags();
+    return issues;
   }
 
   Future<void> _persistFlags() async {
@@ -822,10 +870,52 @@ class AppState extends ChangeNotifier {
     return int.tryParse(paragraphId.substring(2));
   }
 
+  /// ISO 639-1 code for the configured target language; the validator's
+  /// script and untranslated checks key off these codes, not display names
+  /// like 'Vietnamese'. Falls back to the first token of the language name.
+  String _targetIsoCode() {
+    final name = _llmConfig.targetLanguageName.toLowerCase().trim();
+    switch (name) {
+      case 'japanese':
+        return 'ja';
+      case 'chinese':
+      case 'mandarin':
+        return 'zh';
+      case 'vietnamese':
+        return 'vi';
+      case 'myanmar':
+      case 'burmese':
+        return 'my';
+      case 'thai':
+        return 'th';
+      case 'korean':
+        return 'ko';
+      case 'russian':
+        return 'ru';
+      case 'arabic':
+        return 'ar';
+      case 'german':
+        return 'de';
+      case 'french':
+        return 'fr';
+      case 'spanish':
+        return 'es';
+      case 'indonesian':
+        return 'id';
+      case 'italian':
+        return 'it';
+      case 'portuguese':
+        return 'pt';
+      default:
+        return name.split(RegExp(r'[-_ ]')).first;
+    }
+  }
+
   String? _buildMemoryContext(
     List<String> chapterParagraphs,
     int index, {
     TranslatedPair? before,
+    String? retryHint,
   }) {
     final previous = previousPairs(
       index: index,
@@ -834,10 +924,14 @@ class AppState extends ChangeNotifier {
     ).pairs;
     final (memoryInstruction, memoryReference) =
         memoryBlock(notes: _notes, previous: [...previous, ?before]);
-    if (memoryInstruction.isEmpty && memoryReference.isEmpty) return null;
+    final hint = (retryHint == null || retryHint.isEmpty) ? null : retryHint;
+    if (memoryInstruction.isEmpty && memoryReference.isEmpty && hint == null) {
+      return null;
+    }
     return [
       if (memoryInstruction.isNotEmpty) memoryInstruction,
       if (memoryReference.isNotEmpty) memoryReference,
+      ?hint,
     ].join('\n\n');
   }
 
