@@ -13,6 +13,7 @@ import '../services/sentence_splitter.dart';
 import '../services/spread_paginator.dart';
 import '../services/style_rules.dart';
 import '../state/app_state.dart';
+import '../widgets/glossary_sheet.dart';
 import '../widgets/page_swipe_detector.dart';
 import '../widgets/translation_style_options.dart';
 import 'settings_screen.dart';
@@ -1047,6 +1048,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
     ),
   );
 
+  void _showGlossary() => _showReaderSheet(
+    isScrollControlled: true,
+    builder: (_) => const GlossarySheet(),
+  );
+
   /// A bottom sheet in the reading theme. It follows the theme while open, so
   /// choosing one in the sheet shows on the sheet as well.
   void _showReaderSheet({
@@ -1317,6 +1323,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     tooltip: 'Table of contents',
                     icon: const Icon(Icons.list_rounded),
                     onPressed: _showTableOfContents,
+                  ),
+                  IconButton(
+                    tooltip: 'Glossary',
+                    icon: const Icon(Icons.menu_book_rounded),
+                    onPressed: _showGlossary,
                   ),
                 ],
               ),
