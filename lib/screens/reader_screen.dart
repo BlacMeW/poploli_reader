@@ -665,6 +665,114 @@ class _ReaderScreenState extends State<ReaderScreen> {
     ).showSnackBar(const SnackBar(content: Text('Translations cleared')));
   }
 
+  /// Clears the current chapter's translations, then runs every paragraph
+  /// through the translator again. Useful after fixing a glossary entry or
+  /// tweaking the prompt: a plain re-translate would be a no-op because
+  /// already-cached paragraphs are skipped.
+  Future<void> _retranslateChapter() async {
+    final state = context.read<AppState>();
+    final parsed = state.parsedBook;
+    if (parsed == null) return;
+    if (!state.aiConfigured) {
+      _promptConfigureAi();
+      return;
+    }
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (themeContext) => Theme(
+        data: _readThemeOf(themeContext, state.readTheme),
+        child: Builder(
+          builder: (dialogContext) => SimpleDialog(
+            title: Text(
+              'Retranslate chapter',
+              style: dialogContext.texts.titleLarge,
+            ),
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Text(
+                  'Existing translations for this chapter will be replaced. '
+                  'This is useful after editing glossary terms.',
+                  style: dialogContext.texts.bodySmall?.copyWith(
+                    color: dialogContext.colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 16),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialogContext, false),
+                        child: const Text('Cancel'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(dialogContext, true),
+                        child: const Text('Retranslate'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (confirm != true || !mounted) return;
+    final chapter = parsed.chapters[state.currentChapterIndex];
+    try {
+      await state.clearTranslations([
+        for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i',
+      ]);
+      if (!mounted) return;
+      final ids = [
+        for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i',
+      ];
+      final texts = {
+        for (var i = 0; i < chapter.paragraphs.length; i++)
+          'p-$i': chapter.paragraphs[i],
+      };
+      final finished = await state.translatePage(
+        parsed,
+        state.currentChapterIndex,
+        ids,
+        texts,
+      );
+      if (!mounted) return;
+      if (!finished) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Another translation is already running'),
+          ),
+        );
+        return;
+      }
+      // Translated text changes chunk sizes, so pagination must be rebuilt.
+      setState(_rebuildChapterPages);
+      final failed = ids.where((id) => state.errorFor(id) != null).length;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            failed == 0
+                ? 'Chapter retranslated'
+                : 'Chapter retranslated with $failed failed paragraph(s) — tap a paragraph to retry',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is LlmException ? e.message : 'Error: $e';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   /// Translates only the paragraphs currently visible on the current
   /// page (or two-page spread in double mode), so the reader gets an
   /// instant translation of what they are reading instead of waiting
@@ -1044,6 +1152,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
       onClearTranslations: () {
         Navigator.pop(sheetContext);
         _clearTranslations();
+      },
+      onRetranslateChapter: () {
+        Navigator.pop(sheetContext);
+        _retranslateChapter();
       },
     ),
   );
@@ -2129,8 +2241,12 @@ class _BoxedTranslation extends StatelessWidget {
 /// Bottom sheet with typography and reading-mode controls.
 class _ReaderControlsSheet extends StatelessWidget {
   final VoidCallback onClearTranslations;
+  final VoidCallback onRetranslateChapter;
 
-  const _ReaderControlsSheet({required this.onClearTranslations});
+  const _ReaderControlsSheet({
+    required this.onClearTranslations,
+    required this.onRetranslateChapter,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -2386,6 +2502,16 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ),
                   trailing: const Icon(Icons.delete_outline_rounded),
                   onTap: onClearTranslations,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Retranslate chapter…'),
+                  subtitle: const Text(
+                    'Run the whole chapter through the translator again',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  trailing: const Icon(Icons.refresh_rounded),
+                  onTap: onRetranslateChapter,
                 ),
               ],
             ),
