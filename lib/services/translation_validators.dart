@@ -16,6 +16,7 @@ enum Issue {
   repetition('Repeats itself (generation loop)'),
   glossaryMismatch('Glossary placeholders do not match the source'),
   numberMismatch('Numbers do not match the source'),
+  sentenceCountMismatch('Sentence count does not match the source'),
   paragraphSplit('Split into more than one paragraph'),
   tooShort('Much shorter than the source (truncated?)'),
   termInconsistency('Term translated inconsistently across paragraphs'),
@@ -301,6 +302,28 @@ bool isTooShort(String source, String output, [String targetLang = '']) {
   return ss >= 3 && _sentences(output, _outSentenceEnd, 1) * 2 <= ss && ratio < base * 0.8;
 }
 
+/// A translation whose sentence count has ballooned relative to the source:
+/// the model started repeating itself. Unlike [isTooShort] this ignores total
+/// length, so it catches duplication even when the lengths look plausible.
+/// Pure drops and small inputs are deliberately skipped: drops are reported
+/// by [isTooShort] (which names the more actionable issue), and short texts
+/// or texts with few real sentences have unreliable punctuation.
+bool sentenceCountsMatch(String source, String output) {
+  final ss = _sentences(source, _srcSentenceEnd, 3);
+  final os = _sentences(output, _outSentenceEnd, 1);
+  if (ss < 3 || os < 2) return true;
+  // Very short paragraphs are common with short sentences (dialogue,
+  // lists, haiku). Only apply the count check once there is enough text
+  // that dropping or duplicating sentences is clearly anomalous.
+  if (_letters(source).runes.length < 100) return true;
+  // Pure drops (few output sentences) with enough text are already caught
+  // by isTooShort, which reports the more actionable issue. Stay out of
+  // that lane to avoid double-flagging; this check specializes in
+  // duplication, which length ratios cannot see.
+  if (os * 2 <= ss) return true;
+  return !(os >= 6 && ss >= 3 && os >= ss * 2);
+}
+
 /// All quality issues of a translation. [source] and [output] must be in the
 /// masked (token) form the model saw/returned.
 List<Issue> validate({
@@ -316,6 +339,7 @@ List<Issue> validate({
     if (!numbersMatch(source, output)) Issue.numberMismatch,
     if (isSplit(source, output)) Issue.paragraphSplit,
     if (isTooShort(source, output, targetLang)) Issue.tooShort,
+    if (!sentenceCountsMatch(source, output)) Issue.sentenceCountMismatch,
     if (hasForeignScript(source, output, targetLang)) Issue.foreignScript,
   ];
 }
