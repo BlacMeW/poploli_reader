@@ -246,5 +246,40 @@ void main() {
       expect(result.sentences.first.source, 'The door was open.');
       expect(state.flaggedParagraphs, isEmpty);
     });
+
+    test('flagged paragraphs are retried once with a quality hint', () async {
+      // First pass answers in the source language: each sentence is still
+      // English, so the paragraph gets flagged and retried automatically.
+      final run = page();
+      await pumpEventQueue();
+      provider.answer(0, 'The door was open.');
+      await pumpEventQueue();
+      provider.answer(1, 'Nobody was inside.');
+      await pumpEventQueue();
+      provider.answer(2, 'She waited there.');
+      await pumpEventQueue();
+      // The flagged result stays visible while the automatic retry runs.
+      expect(state.flaggedParagraphs, ['p-0']);
+      expect(state.chapterTranslations['p-0']?.translation, text);
+      // The retry pass starts on its own and carries a quality hint.
+      await pumpEventQueue();
+      expect(provider.requests.length, 4);
+      expect(provider.requests[3].prompt, contains('was flagged'));
+      expect(
+        provider.requests[3].prompt,
+        contains('do not copy or repeat the source text'),
+      );
+
+      provider.answer(3, 'Un.');
+      await pumpEventQueue();
+      provider.answer(4, 'Deux.');
+      await pumpEventQueue();
+      provider.answer(5, 'Trois.');
+      await pumpEventQueue();
+      expect(await run, isTrue);
+      expect(provider.requests, hasLength(6));
+      expect(state.flaggedParagraphs, isEmpty);
+      expect(state.chapterTranslations['p-0']?.translation, 'Un. Deux. Trois.');
+    });
   });
 }
