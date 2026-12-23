@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../app.dart';
 import '../services/glossary.dart';
+import '../services/glossary_suggest.dart';
 import '../state/app_state.dart';
 
 /// Body of the "Glossary" bottom sheet in the reader: lists the current
@@ -44,11 +45,29 @@ class _GlossarySheetState extends State<GlossarySheet> {
     await _save(Glossary(entries));
   }
 
+  /// Shows auto-suggested candidates from the open chapter and appends the
+  /// tapped one as a new glossary entry with just its source term filled in.
+  Future<void> _openSuggestions() async {
+    final suggestions = context.read<AppState>().glossarySuggestions();
+    if (suggestions.isEmpty || !mounted) return;
+    final sel = await showDialog<GlossarySuggestion>(
+      context: context,
+      builder: (_) => _SuggestDialog(suggestions: suggestions),
+    );
+    if (sel == null || !mounted) return;
+    final g = context.read<AppState>().glossary;
+    final entries = List<GlossaryEntry>.of(g.entries)
+      ..add(GlossaryEntry(source: sel.source, target: sel.source));
+    await _save(Glossary(entries));
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final texts = context.texts;
     final entries = context.watch<AppState>().glossary.entries;
+    // Cheap: scans the current chapter's translated paragraphs only.
+    final suggestions = context.watch<AppState>().glossarySuggestions();
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
@@ -81,6 +100,15 @@ class _GlossarySheetState extends State<GlossarySheet> {
                     ),
                   ),
                   const Spacer(),
+                  if (suggestions.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: TextButton.icon(
+                        onPressed: _openSuggestions,
+                        icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                        label: Text('Suggest (${suggestions.length})'),
+                      ),
+                    ),
                   FilledButton.tonalIcon(
                     onPressed: () => _addOrEdit(),
                     icon: const Icon(Icons.add_rounded, size: 18),
@@ -301,6 +329,76 @@ class _EntryDialogState extends State<_EntryDialog> {
         FilledButton(
           onPressed: canSave ? _submit : null,
           child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+
+/// Picker dialog listing auto-suggested glossary candidates from the open
+/// chapter. Pops with the tapped [GlossarySuggestion], null when cancelled.
+class _SuggestDialog extends StatelessWidget {
+  final List<GlossarySuggestion> suggestions;
+
+  const _SuggestDialog({required this.suggestions});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final texts = context.texts;
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.auto_awesome_rounded, size: 18, color: colors.primary),
+          const SizedBox(width: 8),
+          const Text('Suggested terms'),
+        ],
+      ),
+      contentPadding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      content: SizedBox(
+        width: 360,
+        child: ListView.separated(
+          shrinkWrap: true,
+          itemCount: suggestions.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (context, i) {
+            final s = suggestions[i];
+            return ListTile(
+              dense: true,
+              title: Text(
+                s.source,
+                style: texts.titleSmall,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.primaryContainer.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '${s.count}\u00d7',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: colors.onPrimaryContainer,
+                  ),
+                ),
+              ),
+              onTap: () => Navigator.pop(context, s),
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
         ),
       ],
     );

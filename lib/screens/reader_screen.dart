@@ -178,6 +178,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         (s.autoTranslate && s.aiConfigured);
     // Measuring a chapter is too slow for every rebuild.
     final chapterKey = '${identityHashCode(parsed)}:$index';
+    _flaggedOnlyLaidOut = s.flaggedOnly;
     final layoutKey = [
       chapterKey,
       double,
@@ -227,6 +228,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   static PageSlice _whole(int paragraph) =>
       (paragraph: paragraph, from: 0, to: null);
+
+  // Last flagged-only value used to lay out _chapterPages; the Consumer
+  // builder compares against it to detect filter changes that need a
+  // re-pagination (see build()).
+  bool _flaggedOnlyLaidOut = false;
 
   List<List<PageSlice>> _singlePages(List<int> indices) {
     final per = _paragraphsPerPage();
@@ -1201,6 +1207,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
       builder: (context, state, _) {
         _ensureChapterTranslations();
         _followVariant(state.translationVariant);
+        // The flagged-only filter changes which indices get paginated, but
+        // nothing else re-runs pagination when the toggle flips — rebuild
+        // the layout here (before any page reads _chapterPages) so the
+        // empty "no flagged paragraphs" state is not masked by stale pages.
+    if (state.flaggedOnly != _flaggedOnlyLaidOut) _rebuildChapterPages();
 
         if (state.currentBook?.id != widget.book.id) {
           // Book was switched underneath us; (re)open it.
@@ -1501,8 +1512,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     child: Builder(
                       builder: (context) {
                         if (_chapterPages.isEmpty) {
-                        return _EmptyChapter(flaggedOnly: state.flaggedOnly);
-                      }
+                          return _EmptyChapter(flaggedOnly: state.flaggedOnly);
+                        }
                         final isLastUnit = page == unitCount - 1;
 
                         Widget paragraphAt(PageSlice slice) => _ParagraphView(

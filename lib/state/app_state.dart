@@ -10,6 +10,7 @@ import '../models/models.dart';
 import '../services/book_memory.dart';
 import '../services/book_parser.dart';
 import '../services/glossary.dart';
+import '../services/glossary_suggest.dart' as glossary_suggest;
 import '../services/llm_client.dart';
 import '../services/sentence_splitter.dart';
 import '../services/settings_repository.dart';
@@ -885,6 +886,26 @@ class AppState extends ChangeNotifier {
     final chapterId = _currentChapterId;
     if (b == null || chapterId == null || !_saveTranslations) return;
     await repo.saveFlags(b.id, chapterId, _flaggedParagraphs.toList());
+  }
+
+  /// Proper-noun-like terms from the open chapter that could become glossary
+  /// entries: terms the model translated away at least once, minus anything
+  /// already pinned in the glossary. Used by the glossary sheet's
+  /// auto-suggest panel; empty when no book is open or nothing is translated.
+  List<glossary_suggest.GlossarySuggestion> glossarySuggestions() {
+    final book = _parsedBook;
+    if (book == null || _currentChapterIndex >= book.chapters.length) return const [];
+    final paragraphs = book.chapters[_currentChapterIndex].paragraphs;
+    final pairs = <({int index, String source, String output})>[];
+    for (var i = 0; i < paragraphs.length; i++) {
+      final t = _chapterTranslations['p-$i'];
+      if (t == null || t.translation.trim().isEmpty) continue;
+      pairs.add((index: i, source: paragraphs[i], output: t.translation));
+    }
+    return glossary_suggest.glossarySuggestions(
+      pairs: pairs,
+      existingSources: _glossary.entries.map((e) => e.source),
+    );
   }
 
   /// True when the provider rejected the request because the prompt exceeds
