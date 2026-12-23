@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
+import 'style_rules.dart';
 
 /// Client for OpenAI-compatible chat completion APIs (OpenAI, Groq,
 /// OpenRouter, Ollama, LM Studio, etc.).
@@ -36,7 +37,7 @@ You are a professional literary translator inside an ebook reader.
 Translate the user's paragraphs into ${config.targetLanguageName}.
 
 Rules:
-${config.nonFiction ? '- This is a NON-FICTION book: translate precisely and naturally, favoring clarity, correct terminology and a neutral, informative tone over literary flourish.\n- Keep technical terms, formulas and proper nouns accurate; render them idiomatically in ${config.targetLanguageName}.' : '- Preserve the meaning, tone and style of the original literary text.\n- Keep the prose natural and idiomatic in ${config.targetLanguageName}, reading like a published translation.'}
+- ${config.styleRules.isEmpty ? styleRulesFor(config.targetLanguageName, BookKind.fiction) : config.styleRules}
 - Keep names and terms consistent across the batch.
 - Do NOT add commentary outside the JSON output.
 - Respond with ONLY a JSON array, no markdown fences.
