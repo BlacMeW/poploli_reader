@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -843,8 +844,40 @@ class AppState extends ChangeNotifier {
       _paragraphIssues[paragraphId] = issues;
     }
     _chapterTranslations[paragraphId] = _assemble(paragraphId, partial);
+    _runTermConsistency();
     _persistFlags();
     return issues;
+  }
+
+  /// Cross-checks the translations loaded for the open chapter: a proper-noun
+  /// -like term rendered one way in most paragraphs and another way in a few
+  /// is flagged on the minority paragraphs. The flag is additive and never
+  /// part of the returned issues from [_applyValidation] — it describes the
+  /// chapter as a whole, so retranslating a single paragraph cannot fix it.
+  void _runTermConsistency() {
+    final book = _parsedBook;
+    if (book == null || _currentChapterIndex >= book.chapters.length) return;
+    final paragraphs = book.chapters[_currentChapterIndex].paragraphs;
+    final pairs = <({int index, String source, String output})>[];
+    for (var i = 0; i < paragraphs.length; i++) {
+      final t = _chapterTranslations['p-$i'];
+      if (t == null || t.translation.trim().isEmpty) continue;
+      pairs.add((index: i, source: paragraphs[i], output: t.translation));
+    }
+    final flagged = inconsistentTermParagraphs(pairs: pairs);
+    if (flagged.isEmpty) return;
+    for (final i in flagged) {
+      final id = 'p-$i';
+      _flaggedParagraphs.add(id);
+      final existing = _paragraphIssues[id];
+      if (existing == null) {
+        _paragraphIssues[id] = [Issue.termInconsistency];
+      } else if (!existing.contains(Issue.termInconsistency)) {
+        _paragraphIssues[id] = [...existing, Issue.termInconsistency];
+      }
+    }
+    unawaited(_persistFlags());
+    notifyListeners();
   }
 
   Future<void> _persistFlags() async {
@@ -1093,6 +1126,7 @@ class AppState extends ChangeNotifier {
     // Flags are kept per chapter; one of another variant has nothing to show.
     _flaggedParagraphs = flagIds.where(chapterMap.containsKey).toSet();
     _paragraphIssues.clear();
+    _runTermConsistency();
     notifyListeners();
   }
 

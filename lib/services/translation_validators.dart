@@ -17,6 +17,7 @@ enum Issue {
   glossaryMismatch('Glossary placeholders do not match the source'),
   paragraphSplit('Split into more than one paragraph'),
   tooShort('Much shorter than the source (truncated?)'),
+  termInconsistency('Term translated inconsistently across paragraphs'),
   foreignScript('Has words in another script or an emoji (Bengali, Malayalam, Arabic, 🖼…)');
 
   const Issue(this.label);
@@ -289,4 +290,84 @@ List<Issue> validate({
     if (isTooShort(source, output, targetLang)) Issue.tooShort,
     if (hasForeignScript(source, output, targetLang)) Issue.foreignScript,
   ];
+}
+
+/// A run of words whose first word is capitalized: a proper-noun-like
+/// candidate term. Single lowercase words and pure numbers are dropped.
+final _capitalRun = RegExp(r"\b[A-Z][\p{L}\p{M}'-]*(?:\s+[\p{L}\p{M}'-]+){0,3}\b", unicode: true);
+
+/// Paragraphs whose translation renders a source term inconsistently with
+/// the rest of the chapter.
+///
+/// Terms are extracted from the SOURCE of each paragraph (glossary tokens,
+/// addresses, numbers and single lowercase words removed; only capitalized
+/// or multi-word runs are kept). For every term appearing in the chapter's
+/// translated paragraphs, we classify each paragraph as keeping the term
+/// verbatim (the term occurs case-insensitively in the output) or as
+/// translating it away (the term is absent from the output). The majority
+/// classification wins (ties resolved by earliest first appearance); the
+/// minority paragraphs are flagged for review. This catches translations
+/// that mix kept-verbatim proper nouns with translated-away ones.
+Set<int> inconsistentTermParagraphs({
+  required List<({int index, String source, String output})> pairs,
+}) {
+  // term -> classification ('verbatim' | 'translated') -> paragraph ids
+  final renderings = <String, Map<String, List<int>>>{};
+  final candidates = <int, Set<String>>{};
+
+  for (final pair in pairs) {
+    if (pair.output.trim().isEmpty) continue;
+    final clean = pair.source.replaceAll(glossaryTokenRe, ' ').replaceAll(_address, ' ');
+    final terms = <String>{};
+    for (final m in _capitalRun.allMatches(clean)) {
+      final term = m[0]!.trim();
+      final words = term.split(RegExp(r'\s+')).where((w) => _letter.hasMatch(w)).length;
+      if (words == 1 && term.length < 3) continue; // initials, lone short words
+      if (int.tryParse(term) != null) continue; // pure numbers
+      terms.add(term);
+    }
+    if (terms.isEmpty) continue;
+    candidates[pair.index] = terms;
+    final outLower = pair.output.toLowerCase();
+    for (final term in terms) {
+      // Classify: the term is kept verbatim when it occurs case-insensitively
+      // in the output; otherwise it was translated away. Substring-matching
+      // (rather than comparing extracted renderings) means a term can never
+      // have two 'verbatim' renderings, so 'verbatim' vs 'translated' is the
+      // only meaningful split for flagging inconsistency.
+      final termLower = term.toLowerCase();
+      final key = outLower.contains(termLower) ? 'verbatim' : 'translated';
+      renderings.putIfAbsent(term, () => {});
+      final byRendering = renderings[term]!;
+      byRendering.putIfAbsent(key, () => []).add(pair.index);
+    }
+  }
+
+  final flagged = <int>{};
+  for (final entry in renderings.entries) {
+    final byRendering = entry.value;
+    // More than one rendering means the term spans multiple paragraphs and
+    // is rendered inconsistently; a single rendering is always consistent.
+    if (byRendering.length < 2) continue;
+    // Majority rendering: most occurrences; ties resolved by earliest first
+    // appearance across the chapter.
+    final ranked = byRendering.entries.toList()
+      ..sort((a, b) {
+        final c = b.value.length.compareTo(a.value.length);
+        if (c != 0) return c;
+        return a.value.first.compareTo(b.value.first);
+      });
+    final majority = ranked.first;
+    for (final other in ranked.skip(1)) {
+      for (final id in other.value) {
+        // Skip paragraphs that already render the term in the majority way.
+        final ids = byRendering[majority.key]!;
+        if (!ids.contains(id)) flagged.add(id);
+      }
+    }
+  }
+
+  // Only flag paragraphs that actually had candidate terms and an output.
+  flagged.removeWhere((i) => !candidates.containsKey(i));
+  return flagged;
 }
