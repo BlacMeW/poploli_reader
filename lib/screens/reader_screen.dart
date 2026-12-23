@@ -92,6 +92,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
   // immediately visible.
   String _lastChunkKey = '';
 
+  // Reading position per book (book id → [chapterIndex, pageIndex, scroll
+  // fraction]). Static so it survives widget-state recreation on book
+  // switch; used to restore the last read page after transient rebuilds
+  // (e.g. translation-error flag reloads).
+  static final Map<String, List<double>> _bookPositions = {};
+  bool _restoredPosition = false;
+
   @override
   void initState() {
     super.initState();
@@ -103,9 +110,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _rebuildChapterPages();
     _scrollController.addListener(_onScroll);
     // Watch for async parsing completion and chapter changes.
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _ensureChapterTranslations(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _ensureChapterTranslations();
+      _maybeRestorePosition();
+    });
   }
 
   /// Heuristic: how many paragraphs fit on a single page at the current
@@ -182,7 +190,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final fraction = max <= 0 ? 0.0 : position.pixels / max;
     // Throttle: rebuilding the whole chapter list on every pixel is wasteful.
     if ((fraction - _scrollFraction).abs() > 0.005) {
-      setState(() => _scrollFraction = fraction);
+      _scrollFraction = fraction;
+      _savePosition();
+      setState(() {});
     }
   }
 
@@ -206,6 +216,55 @@ class _ReaderScreenState extends State<ReaderScreen> {
       state.loadChapterTranslations(parsed, index);
     }
     _lastChapterIndex = index;
+  }
+
+  /// Remembers where the reader is (chapter, page, scroll fraction) so the
+  /// exact spot can be restored after transient rebuilds (flag reloads,
+  /// translation errors) or when coming back to the book.
+  void _savePosition() {
+    final state = context.read<AppState>();
+    final index = state.currentChapterIndex.clamp(0, 1 << 30).toDouble();
+    _bookPositions[widget.book.id] = [
+      index,
+      _pageIndex.clamp(0, 1 << 30).toDouble(),
+      _scrollFraction.clamp(0.0, 1.0),
+    ];
+  }
+
+  /// Restores the saved reading position once the book is parsed. No-op on
+  /// first open (nothing saved yet) or while parsing is still in progress —
+  /// in the latter case the restore is retried on the next rebuild.
+  void _maybeRestorePosition() {
+    if (!mounted || _restoredPosition) return;
+    final state = context.read<AppState>();
+    if (state.parsing || state.parsedBook == null) return;
+    _restoredPosition = true;
+    final saved = _bookPositions[widget.book.id];
+    if (saved == null) return;
+    final chapter = saved[0].round().clamp(
+      0,
+      state.parsedBook!.chapters.length - 1,
+    );
+    final page = saved[1].round();
+    final fraction = saved[2];
+    setState(() {
+      if (chapter != state.currentChapterIndex) {
+        state.goToChapter(chapter);
+        _ensureChapterTranslations();
+      }
+      _pageIndex = page;
+      _rebuildChapterPages();
+      _scrollFraction = fraction;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final position = _scrollController.position;
+      if (position.hasContentDimensions) {
+        _scrollController.jumpTo(
+          position.maxScrollExtent * _scrollFraction,
+        );
+      }
+    });
   }
 
   void _scrollToTop() {
@@ -770,16 +829,24 @@ class _ReaderScreenState extends State<ReaderScreen> {
             ? FontFamily.serif
             : FontFamily.sans;
 
+        // Retry the deferred restore if the first frame ran while parsing
+        // was still in progress. Must run before we snapshot positions.
+        _maybeRestorePosition();
+
         // Re-chunk the chapter whenever it (or the page size) changes and
         // clamp the current page so settings changes can't go out of range.
         _rebuildChapterPages();
+        _savePosition();
         final unitCount = _unitCount();
         final page = unitCount == 0 ? 0 : _pageIndex.clamp(0, unitCount - 1);
 
         // If a setting that affects pagination changed, jump to the top of
         // the (new) current page after layout so the effect is visible.
+        // "Flagged only" is deliberately excluded: toggling or reloading
+        // validation flags reshuffles pages and must NOT yank the reader
+        // back to the top.
         final chunkKey =
-            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}:${state.flaggedOnly}';
+            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}';
         if (chunkKey != _lastChunkKey) {
           final isFirst = _lastChunkKey.isEmpty;
           _lastChunkKey = chunkKey;
