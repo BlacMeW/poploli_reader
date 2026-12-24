@@ -100,12 +100,7 @@ void main() {
   /// Runs the first translation pass. A bad answer triggers the automatic
   /// retry, so two requests (both bad) are released here.
   Future<void> translateFlagged() async {
-    final done = state.translatePage(
-      _parsed,
-      0,
-      ['p-0'],
-      {'p-0': _source},
-    );
+    final done = state.translatePage(_parsed, 0, ['p-0'], {'p-0': _source});
     await pumpEventQueue();
     provider.answer(0, _bad);
     await pumpEventQueue();
@@ -115,39 +110,43 @@ void main() {
     expect(state.issuesFor('p-0'), [Issue.untranslated]);
   }
 
-  test('the retry replaces the translation when the new result is clean',
-      () async {
-    await translateFlagged();
+  test(
+    'the retry replaces the translation when the new result is clean',
+    () async {
+      await translateFlagged();
 
-    // The manual retry issues one more request; a clean answer is adopted.
-    final adopted = state.retryTranslationQuality('p-0', _source);
-    await pumpEventQueue();
-    expect(provider.requests, hasLength(3));
-    provider.answer(2, _good);
-    expect(await adopted, isTrue);
+      // The manual retry issues one more request; a clean answer is adopted.
+      final adopted = state.retryTranslationQuality('p-0', _source);
+      await pumpEventQueue();
+      expect(provider.requests, hasLength(3));
+      provider.answer(2, _good);
+      expect(await adopted, isTrue);
 
-    expect(state.chapterTranslations['p-0']?.translation, _good);
-    expect(state.issuesFor('p-0'), isEmpty);
-    expect(state.flaggedParagraphs, isNot(contains('p-0')));
-    expect(state.loadingParagraphs, isNot(contains('p-0')));
-  });
+      expect(state.chapterTranslations['p-0']?.translation, _good);
+      expect(state.issuesFor('p-0'), isEmpty);
+      expect(state.flaggedParagraphs, isNot(contains('p-0')));
+      expect(state.loadingParagraphs, isNot(contains('p-0')));
+    },
+  );
 
-  test('the retry keeps the stored translation when the new result is worse',
-      () async {
-    await translateFlagged();
+  test(
+    'the retry keeps the stored translation when the new result is worse',
+    () async {
+      await translateFlagged();
 
-    // The retry answers with the same problem again: not adopted, and the
-    // flagged paragraph keeps its stored text and its issues.
-    final adopted = state.retryTranslationQuality('p-0', _source);
-    await pumpEventQueue();
-    provider.answer(2, _bad);
-    expect(await adopted, isFalse);
+      // The retry answers with the same problem again: not adopted, and the
+      // flagged paragraph keeps its stored text and its issues.
+      final adopted = state.retryTranslationQuality('p-0', _source);
+      await pumpEventQueue();
+      provider.answer(2, _bad);
+      expect(await adopted, isFalse);
 
-    expect(state.chapterTranslations['p-0']?.translation, _bad);
-    expect(state.flaggedParagraphs, contains('p-0'));
-    expect(state.issuesFor('p-0'), [Issue.untranslated]);
-    expect(state.loadingParagraphs, isNot(contains('p-0')));
-  });
+      expect(state.chapterTranslations['p-0']?.translation, _bad);
+      expect(state.flaggedParagraphs, contains('p-0'));
+      expect(state.issuesFor('p-0'), [Issue.untranslated]);
+      expect(state.loadingParagraphs, isNot(contains('p-0')));
+    },
+  );
 
   test('the retry carries the flagged issues as a quality hint', () async {
     await translateFlagged();
@@ -161,11 +160,63 @@ void main() {
     expect(await adopted, isTrue);
   });
 
-  test('the retry is a no-op when the paragraph has no stored issues',
-      () async {
-    expect(await state.retryTranslationQuality('p-0', _source), isFalse);
-    expect(provider.requests, isEmpty);
+  test(
+    'the retry is a no-op when the paragraph has no stored issues',
+    () async {
+      expect(await state.retryTranslationQuality('p-0', _source), isFalse);
+      expect(provider.requests, isEmpty);
+    },
+  );
+
+  test('an unflagged retry adopts a clean retranslation', () async {
+    // First pass validates clean, so p-0 is stored but not flagged.
+    final done = state.translatePage(_parsed, 0, ['p-0'], {'p-0': _source});
+    await pumpEventQueue();
+    provider.answer(0, _good);
+    await done;
+    expect(state.flaggedParagraphs, isEmpty);
+    expect(state.chapterTranslations['p-0']?.translation, _good);
+
+    // Retrying without stored issues needs allowUnflagged; the clean-ish
+    // answer below validates clean and is adopted.
+    final retried = state.retryTranslationQuality(
+      'p-0',
+      _source,
+      allowUnflagged: true,
+    );
+    await pumpEventQueue();
+    expect(provider.requests, hasLength(2));
+    provider.answer(1, _good);
+    expect(await retried, isTrue);
+    expect(state.flaggedParagraphs, isEmpty);
+    expect(state.loadingParagraphs, isNot(contains('p-0')));
   });
+
+  test(
+    'an unflagged retry keeps the stored translation on a bad answer',
+    () async {
+      final done = state.translatePage(_parsed, 0, ['p-0'], {'p-0': _source});
+      await pumpEventQueue();
+      provider.answer(0, _good);
+      await done;
+      expect(state.flaggedParagraphs, isEmpty);
+
+      // The second attempt echoes the source: it is not clean, so the
+      // stored good translation survives and nothing gets flagged.
+      final retried = state.retryTranslationQuality(
+        'p-0',
+        _source,
+        allowUnflagged: true,
+      );
+      await pumpEventQueue();
+      provider.answer(1, _bad);
+      expect(await retried, isFalse);
+      expect(state.chapterTranslations['p-0']?.translation, _good);
+      expect(state.flaggedParagraphs, isEmpty);
+      expect(state.issuesFor('p-0'), isEmpty);
+      expect(state.loadingParagraphs, isNot(contains('p-0')));
+    },
+  );
 
   test('the retry is a no-op with empty text', () async {
     // Give the paragraph a stored, flagged translation first.
@@ -175,23 +226,25 @@ void main() {
     expect(provider.requests, hasLength(2));
   });
 
-  test('a retry that fixes the paragraph also works after a kept attempt',
-      () async {
-    await translateFlagged();
+  test(
+    'a retry that fixes the paragraph also works after a kept attempt',
+    () async {
+      await translateFlagged();
 
-    // First manual retry: still broken, kept.
-    final kept = state.retryTranslationQuality('p-0', _source);
-    await pumpEventQueue();
-    provider.answer(2, _bad);
-    expect(await kept, isFalse);
+      // First manual retry: still broken, kept.
+      final kept = state.retryTranslationQuality('p-0', _source);
+      await pumpEventQueue();
+      provider.answer(2, _bad);
+      expect(await kept, isFalse);
 
-    // Second manual retry: fixed, adopted.
-    final adopted = state.retryTranslationQuality('p-0', _source);
-    await pumpEventQueue();
-    expect(provider.requests, hasLength(4));
-    provider.answer(3, _good);
-    expect(await adopted, isTrue);
-    expect(state.chapterTranslations['p-0']?.translation, _good);
-    expect(state.flaggedParagraphs, isNot(contains('p-0')));
-  });
+      // Second manual retry: fixed, adopted.
+      final adopted = state.retryTranslationQuality('p-0', _source);
+      await pumpEventQueue();
+      expect(provider.requests, hasLength(4));
+      provider.answer(3, _good);
+      expect(await adopted, isTrue);
+      expect(state.chapterTranslations['p-0']?.translation, _good);
+      expect(state.flaggedParagraphs, isNot(contains('p-0')));
+    },
+  );
 }

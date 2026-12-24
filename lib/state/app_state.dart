@@ -64,11 +64,7 @@ class AppState extends ChangeNotifier {
 
   /// Book formats we can parse. Anything else is rejected before copying,
   /// so unsupported files never linger in the staged books directory.
-  static const Set<String> _supportedExtensions = {
-    '.epub',
-    '.txt',
-    '.md',
-  };
+  static const Set<String> _supportedExtensions = {'.epub', '.txt', '.md'};
 
   Future<Book?> addBookFile(String filePath) async {
     final ext = p.extension(filePath).toLowerCase();
@@ -503,8 +499,9 @@ class AppState extends ChangeNotifier {
 
   /// Signature of the glossary mixed into cache keys: editing a glossary
   /// entry invalidates previously cached translations automatically.
-  String get _glossarySig =>
-      _glossary.isEmpty ? '' : _glossary.toJson().toString().hashCode.toString();
+  String get _glossarySig => _glossary.isEmpty
+      ? ''
+      : _glossary.toJson().toString().hashCode.toString();
 
   /// Per-book AI-drafted reading notes.
   String _notes = '';
@@ -749,7 +746,8 @@ class AppState extends ChangeNotifier {
       _partials.remove(id);
       partial = _PartialTranslation(sources, _glossary);
       _partials[id] = partial;
-      final hint = 'The previous translation of this paragraph was flagged '
+      final hint =
+          'The previous translation of this paragraph was flagged '
           '(${issues.map((i) => i.label).join(', ')}). '
           'Produce a complete, correct translation in the target language — '
           'do not copy or repeat the source text.';
@@ -851,7 +849,10 @@ class AppState extends ChangeNotifier {
   /// validator finds issues; a clean result clears any previous flag.
   ///
   /// Returns the issues found (empty when the result is clean).
-  List<Issue> _applyValidation(String paragraphId, _PartialTranslation partial) {
+  List<Issue> _applyValidation(
+    String paragraphId,
+    _PartialTranslation partial,
+  ) {
     final issues = validate(
       source: partial.masked.map((m) => m.text).join(' '),
       output: _joinSentences(partial.replies.map((r) => r.translation.trim())),
@@ -914,7 +915,9 @@ class AppState extends ChangeNotifier {
   /// auto-suggest panel; empty when no book is open or nothing is translated.
   List<glossary_suggest.GlossarySuggestion> glossarySuggestions() {
     final book = _parsedBook;
-    if (book == null || _currentChapterIndex >= book.chapters.length) return const [];
+    if (book == null || _currentChapterIndex >= book.chapters.length) {
+      return const [];
+    }
     final paragraphs = book.chapters[_currentChapterIndex].paragraphs;
     final pairs = <({int index, String source, String output})>[];
     for (var i = 0; i < paragraphs.length; i++) {
@@ -996,8 +999,10 @@ class AppState extends ChangeNotifier {
       sameChapter: (_) => true,
       pairAt: (i) => _chapterPairAt(chapterParagraphs, i),
     ).pairs;
-    final (memoryInstruction, memoryReference) =
-        memoryBlock(notes: _notes, previous: [...previous, ?before]);
+    final (memoryInstruction, memoryReference) = memoryBlock(
+      notes: _notes,
+      previous: [...previous, ?before],
+    );
     final hint = (retryHint == null || retryHint.isEmpty) ? null : retryHint;
     if (memoryInstruction.isEmpty && memoryReference.isEmpty && hint == null) {
       return null;
@@ -1106,10 +1111,7 @@ class AppState extends ChangeNotifier {
 
   /// Returns the already-stored source=>translation pair at [index] in the
   /// chapter, or null when that paragraph has no translation yet.
-  TranslatedPair? _chapterPairAt(
-    List<String> chapterParagraphs,
-    int index,
-  ) {
+  TranslatedPair? _chapterPairAt(List<String> chapterParagraphs, int index) {
     if (index < 0 || index >= chapterParagraphs.length) return null;
     final id = 'p-$index';
     final source = chapterParagraphs[index];
@@ -1189,16 +1191,10 @@ class AppState extends ChangeNotifier {
         variant: variant,
       );
       if (saved != null) {
-        await repo.saveCachedTranslations(
-          book.id,
-          chapterId,
-          config,
-          {
-            for (final e in saved.entries)
-              if (!ids.contains(e.key)) e.key: e.value,
-          },
-          variant: variant,
-        );
+        await repo.saveCachedTranslations(book.id, chapterId, config, {
+          for (final e in saved.entries)
+            if (!ids.contains(e.key)) e.key: e.value,
+        }, variant: variant);
       }
       final flags = await repo.loadFlags(book.id, chapterId);
       await repo.saveFlags(book.id, chapterId, [
@@ -1254,15 +1250,22 @@ class AppState extends ChangeNotifier {
   /// is currently flagged with, and keeps the new result only when it is
   /// clean or strictly better than the stored translation (fewer issues,
   /// or the same count without repeating any issue). A worse or equally
-  /// broken second attempt never replaces what is on screen. Returns true
+  /// broken second attempt never replaces what is on screen. Pass
+  /// [allowUnflagged] to also retry a paragraph that has no stored issues:
+  /// the new result is then adopted only when it validates clean, so a
+  /// second attempt can never make a passing paragraph worse. Returns true
   /// when the new translation was adopted; false when it was kept the old
-  /// one, or when nothing could run (loading, no stored issues, empty text).
-  Future<bool> retryTranslationQuality(String paragraphId, String text) async {
+  /// one, or when nothing could run (loading, nothing stored, empty text).
+  Future<bool> retryTranslationQuality(
+    String paragraphId,
+    String text, {
+    bool allowUnflagged = false,
+  }) async {
     if (_loadingParagraphs.contains(paragraphId)) return false;
     final old = _chapterTranslations[paragraphId];
     if (old == null || text.trim().isEmpty) return false;
     final oldIssues = List<Issue>.of(issuesFor(paragraphId));
-    if (oldIssues.isEmpty) return false;
+    if (oldIssues.isEmpty && !allowUnflagged) return false;
     final chapterMap = _chapterTranslations;
     final book = _parsedBook;
     final chapter = book != null && _currentChapterIndex < book.chapters.length
@@ -1273,10 +1276,13 @@ class AppState extends ChangeNotifier {
     try {
       final sources = splitSentences(text);
       if (sources.isEmpty) return false;
-      final hint = 'The previous translation of this paragraph was flagged '
-          '(${oldIssues.map((i) => i.label).join(', ')}). '
-          'Produce a complete, correct translation in the target language — '
-          'do not copy or repeat the source text.';
+      final hint = oldIssues.isEmpty
+          ? 'Produce a fresh, complete, correct translation in the target '
+                'language — do not copy or repeat the source text.'
+          : 'The previous translation of this paragraph was flagged '
+                '(${oldIssues.map((i) => i.label).join(', ')}). '
+                'Produce a complete, correct translation in the target language '
+                '— do not copy or repeat the source text.';
       final partial = _PartialTranslation(sources, _glossary);
       for (final at in List.generate(sources.length, (i) => i)) {
         final result = await _translateSentence(
@@ -1297,15 +1303,19 @@ class AppState extends ChangeNotifier {
       }
       if (!identical(chapterMap, _chapterTranslations)) return false;
       final newIssues = _applyValidation(paragraphId, partial);
-      final adopted = newIssues.length < oldIssues.length ||
-          !newIssues.any(oldIssues.contains);
+      final adopted = oldIssues.isEmpty
+          // No stored baseline: only a clean retranslation is adopted, so a
+          // retry of a passing paragraph can never leave it worse.
+          ? newIssues.isEmpty
+          : newIssues.length < oldIssues.length ||
+                !newIssues.any(oldIssues.contains);
       if (adopted) {
         _autoRetries.remove(paragraphId);
         await _cacheChapter();
       } else {
         // The worse attempt must not linger: restore what was stored.
         _chapterTranslations[paragraphId] = old;
-        if (_flaggedParagraphs.contains(paragraphId)) {
+        if (_flaggedParagraphs.contains(paragraphId) && oldIssues.isNotEmpty) {
           _paragraphIssues[paragraphId] = oldIssues;
         } else {
           _flaggedParagraphs.remove(paragraphId);
@@ -1332,9 +1342,7 @@ class AppState extends ChangeNotifier {
     _draftingNotes = true;
     notifyListeners();
     try {
-      final chapterTexts = [
-        for (final c in book.chapters) c.paragraphs,
-      ];
+      final chapterTexts = [for (final c in book.chapters) c.paragraphs];
       var excerpts = notesExcerpts(chapterTexts);
       // Small local models often have only ~8k tokens of context; cap the
       // combined excerpt text so the drafting prompt can't overflow it.
