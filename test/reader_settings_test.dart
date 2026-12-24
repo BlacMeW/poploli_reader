@@ -76,53 +76,46 @@ void main() {
         httpClient: MockClient((request) async {
           final messages =
               ((jsonDecode(request.body) as Map)['messages'] as List);
-          final content =
-              messages.firstWhere((m) => m['role'] == 'user')['content']
-                  as String;
-          // The style rules travel in the system message; record both so
-          // style assertions can check the full request.
-          final system =
-              messages.firstWhere((m) => m['role'] == 'system')['content']
-                  as String;
-          prompts.add('$system\n$content');
-          // The prompt embeds a consistency-context block that may quote
-          // digits from earlier paragraphs; only parse the actual
-          // paragraph text inside the <p id="..."> tag.
-          final para =
-              RegExp(r'<p id="p-\d+">([^<]*)</p>')
-                  .firstMatch(content)
-                  ?.group(1) ??
-              '';
-          final m = RegExp(r'Paragraph number (\d+)').firstMatch(para);
-          final String translation;
-          if (para.contains('It goes on and on')) {
-            // Sentence-by-sentence translation sends each sentence
-            // separately; the second reply must not repeat the paragraph
-            // number or the joined output fails number validation.
-            translation = 'Cela continue encore et encore.';
-          } else if (m != null) {
-            translation = 'Le paragraphe numéro ${m.group(1)} est ici.';
-          } else {
-            translation = 'Une phrase traduite.';
-          }
-          return http.Response(
-            jsonEncode({
-              'choices': [
-                {
-                  'message': {
-                    'content': jsonEncode([
-                      {
-                        'id': 'x',
-                        'translation': translation,
-                        'note': 'Une note.',
-                      },
-                    ]),
-                  },
-                },
-              ],
-            }),
-            200,
-          );
+            final content =
+                messages.firstWhere((m) => m['role'] == 'user')['content']
+                    as String;
+            // The style rules travel in the system message; record both so
+            // style assertions can check the full request.
+            final system =
+                messages.firstWhere((m) => m['role'] == 'system')['content']
+                    as String;
+            prompts.add('$system\n$content');
+            // The prompt embeds a consistency-context block that may quote
+            // digits from earlier paragraphs; only parse the actual
+            // paragraph text inside the <p id="..."> tag.
+            final para =
+                RegExp(r'<p id="p-\d+">([^<]*)</p>')
+                    .firstMatch(content)
+                    ?.group(1) ??
+                '';
+            final m = RegExp(r'Paragraph number (\d+)').firstMatch(para);
+            final String translation;
+            if (para.contains('It goes on and on')) {
+              // Sentence-by-sentence translation sends each sentence
+              // separately; the second reply must not repeat the paragraph
+              // number or the joined output fails number validation.
+              translation = 'Cela continue encore et encore.';
+            } else if (m != null) {
+              translation = 'Le paragraphe numéro ${m.group(1)} est ici.';
+            } else {
+              translation = 'Une phrase traduite.';
+            }
+            // The client POSTs stream: true and serves streamed SSE deltas
+            // verbatim as the single-sentence translation, so the mock serves
+            // plain-text SSE deltas — no batch JSON wrapper. The number keeps
+            // the paragraph's own digit so number validation stays happy.
+            return http.Response(
+              'data: '
+              '${jsonEncode({'choices': [{'delta': {'content': translation}}]})}\n\n'
+              'data: [DONE]\n',
+              200,
+              headers: {'content-type': 'text/event-stream; charset=utf-8'},
+            );
         }),
       ),
     );

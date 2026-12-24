@@ -64,18 +64,17 @@ void main() {
         final match =
             RegExp(r'<p id="p-\d+">([^<]*)</p>').firstMatch(content);
         final text = match?.group(1) ?? '';
-        final payload = jsonEncode([
-          {'id': 'x', 'translation': 'translated: $text', 'note': ''},
-        ]);
+        final chunk = jsonEncode({
+          'choices': [
+            {
+              'delta': {'content': 'translated: ${text.trim()}'},
+            },
+          ],
+        });
         return http.Response(
-          jsonEncode({
-            'choices': [
-              {
-                'message': {'content': payload},
-              },
-            ],
-          }),
+          'data: $chunk\n\ndata: [DONE]\n',
           200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
         );
       }),
     );

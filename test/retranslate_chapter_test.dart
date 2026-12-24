@@ -56,20 +56,16 @@ class _Provider {
       m.group(1)!,
   ];
 
+  // The client POSTs stream: true and returns the streamed text verbatim as
+  // the single-sentence translation, so the mock serves an SSE delta whose
+  // content is the plain translation text itself (no batch JSON wrapper).
   void answer(int i, String text) => requests[i].reply.complete(
     http.Response(
-      jsonEncode({
-        'choices': [
-          {
-            'message': {
-              'content': jsonEncode([
-                {'id': idsOf(i).single, 'translation': text},
-              ]),
-            },
-          },
-        ],
-      }),
+      'data: '
+      '${jsonEncode({'choices': [{'delta': {'content': text}}]})}\n\n'
+      'data: [DONE]\n',
       200,
+      headers: {'content-type': 'text/event-stream; charset=utf-8'},
     ),
   );
 }
@@ -107,24 +103,30 @@ void main() {
 
   test('retranslating a chapter issues fresh requests and replaces text', () async {
     // First pass over the chapter.
+    // NOTE: answers must satisfy the quality validators in
+    // lib/services/translation_validators.dart — in particular `numbersMatch`,
+    // which folds spelled-out number words in the source ("Alpha one.") to
+    // digits ({1,2,3,4}). A flagged answer triggers the automatic
+    // quality-retry pass in _translateSentences, issuing extra requests this
+    // test never answers — hanging until the test times out.
     final first = retranslate(state, 0);
     for (var i = 0; i < 4; i++) {
       await pumpEventQueue();
-      provider.answer(i, 'old $i');
+      provider.answer(i, 'alpha ${i + 1}');
     }
     expect(await first, isTrue);
-    expect(state.chapterTranslations['p-0']?.translation, 'old 0');
+    expect(state.chapterTranslations['p-0']?.translation, 'alpha 1');
     expect(provider.requests, hasLength(4));
 
     // Second pass must not be a no-op: fresh requests, new text.
     final second = retranslate(state, 0);
     for (var i = 0; i < 4; i++) {
       await pumpEventQueue();
-      provider.answer(4 + i, 'new $i');
+      provider.answer(4 + i, 'beta ${i + 1}');
     }
     expect(await second, isTrue);
-    expect(state.chapterTranslations['p-0']?.translation, 'new 0');
-    expect(state.chapterTranslations['p-3']?.translation, 'new 3');
+    expect(state.chapterTranslations['p-0']?.translation, 'beta 1');
+    expect(state.chapterTranslations['p-3']?.translation, 'beta 4');
     // The cached pass issued 4 requests, the retranslate issued 4 more.
     expect(provider.requests, hasLength(8));
     expect(provider.idsOf(4), ['p-0']);
@@ -135,7 +137,7 @@ void main() {
     final first = retranslate(state, 0);
     for (var i = 0; i < 4; i++) {
       await pumpEventQueue();
-      provider.answer(i, 'old $i');
+      provider.answer(i, 'alpha ${i + 1}');
     }
     expect(await first, isTrue);
 
@@ -150,14 +152,14 @@ void main() {
     await pumpEventQueue();
     expect(await again, isTrue);
     expect(provider.requests, hasLength(4));
-    expect(state.chapterTranslations['p-0']?.translation, 'old 0');
+    expect(state.chapterTranslations['p-0']?.translation, 'alpha 1');
   });
 
   test('retranslate of one chapter does not touch the other', () async {
     final first = retranslate(state, 0);
     for (var i = 0; i < 4; i++) {
       await pumpEventQueue();
-      provider.answer(i, 'old $i');
+      provider.answer(i, 'alpha ${i + 1}');
     }
     expect(await first, isTrue);
 
@@ -171,18 +173,21 @@ void main() {
       {'p-0': 'Beta one.', 'p-1': 'Beta two.'},
     );
     await pumpEventQueue();
-    provider.answer(4, 'beta un.');
+    // Chapter-1 answers carry digits 1 and 2: the source folds "Beta one."
+    // / "Beta two." to digits {1}/{2}, so each sentence must keep its digit
+    // or numbersMatch flags it (see the note in the first test).
+    provider.answer(4, 'alpha un 1.');
     await pumpEventQueue();
-    provider.answer(5, 'beta deux.');
+    provider.answer(5, 'alpha deux 2.');
     expect(await other, isTrue);
 
     final second = retranslate(state, 0);
     for (var i = 0; i < 4; i++) {
       await pumpEventQueue();
-      provider.answer(6 + i, 'new $i');
+      provider.answer(6 + i, 'gamma ${i + 1}');
     }
     expect(await second, isTrue);
-    expect(state.chapterTranslations['p-0']?.translation, 'new 0');
-    expect(state.chapterTranslations['p-1']?.translation, 'new 1');
+    expect(state.chapterTranslations['p-0']?.translation, 'gamma 1');
+    expect(state.chapterTranslations['p-1']?.translation, 'gamma 2');
   });
 }

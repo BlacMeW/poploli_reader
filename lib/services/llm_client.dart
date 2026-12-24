@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -202,6 +203,32 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
     return content;
   }
 
+  /// A short dictionary meaning of [word] as it is used in [passage].
+  Future<String> lookupWord({
+    required LlmConfig config,
+    required String word,
+    required String passage,
+  }) async {
+    final content = await _chat(
+      config: config,
+      messages: [
+        {
+          'role': 'system',
+          'content':
+              'You are a bilingual dictionary inside an ebook reader. Answer '
+              'only with what the word means in this passage, written in '
+              '${config.targetLanguageName}, in at most 12 words. No '
+              'explanation, no markdown.',
+        },
+        {
+          'role': 'user',
+          'content': 'Passage:\n"""\n$passage\n"""\n\nWord: $word',
+        },
+      ],
+    );
+    return stripMarkup(content);
+  }
+
   Future<String> _chat({
     required LlmConfig config,
     required List<Map<String, String>> messages,
@@ -354,6 +381,322 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
       .replaceAll('>', '&gt;');
 
   void dispose() => _http.close();
+
+  /// Longest wait for the reply to start, and between two chunks of it.
+  static const _streamTimeout = Duration(seconds: 90);
+
+  /// Streams a single-paragraph translation over SSE and returns the full
+  /// [TranslationResult] once generation finishes. [onDelta], when provided,
+  /// receives the accumulated raw text after each chunk so the UI can show a
+  /// typewriter preview. Returns partial text early when [stopped] turns true.
+  /// Falls back to the non-streaming path when the server rejects streaming.
+  Future<TranslationResult> translateOneStreaming({
+    required LlmConfig config,
+    required String id,
+    required String sentence,
+    bool includeNotes = false,
+    String? context,
+    void Function(String)? onDelta,
+    bool Function()? stopped,
+  }) async {
+    if (!config.isConfigured) {
+      throw const LlmException(
+        'AI provider is not configured. Open Settings to set the Base URL and model.',
+      );
+    }
+
+    final rules = config.styleRules.isEmpty
+        ? styleRulesFor(config.targetLanguageName, BookKind.fiction)
+        : config.styleRules;
+    final buffer = StringBuffer()
+      ..writeln(
+        'Translate the following passage into ${config.targetLanguageName}.',
+      );
+    buffer
+      ..writeln()
+      ..writeln('STYLE RULES (follow them exactly):')
+      ..writeln(rules);
+    if (isBurmese(config.targetLanguageName)) {
+      buffer.writeln(
+        '- My fluency level is beginner: for every natural-sounding '
+        'compound, idiom or literary phrase, add a short everyday '
+        'Burmese explanation in parentheses.',
+      );
+    }
+    if (context != null && context.trim().isNotEmpty) {
+      buffer
+        ..writeln()
+        ..writeln(
+          'For terminology and tone consistency, here is the '
+          'previous translation (do NOT translate it again):',
+        )
+        ..writeln('"""')
+        ..writeln(context.trim())
+        ..writeln('"""');
+    }
+    buffer
+      ..writeln()
+      ..writeln(
+        'Respond with the translation as plain text only — no '
+        'markdown, no code fences, no commentary, no HTML or <p> tags.',
+      )
+      ..writeln(
+        'Write the Burmese text directly in Burmese script; never '
+        'transliterate it into Latin letters.',
+      )
+      ..writeln()
+      ..writeln('<p id="$id">')
+      ..writeln(_escape(sentence))
+      ..writeln('</p>');
+    if (includeNotes) {
+      buffer.writeln();
+      buffer.writeln(
+        'Below the translation, on a new line starting with ---, add one '
+        'short note (1-2 sentences) on tone, cultural context, or an '
+        'untranslatable wordplay.',
+      );
+    }
+    final prompt = buffer.toString();
+
+    final base = config.baseUrl.trim();
+    final uri = Uri.parse(
+      '${base.endsWith('/') ? base.substring(0, base.length - 1) : base}'
+      '/chat/completions',
+    );
+    final key = config.apiKey.trim();
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      if (key.isNotEmpty) 'Authorization': 'Bearer $key',
+    };
+    final request = http.Request('POST', uri)
+      ..headers.addAll(headers)
+      ..body = jsonEncode({
+        'model': config.model.trim(),
+        'messages': [
+          {
+            'role': 'system',
+            'content': 'You are a professional literary translator inside an ebook reader.',
+          },
+          {'role': 'user', 'content': prompt},
+        ],
+        'temperature': 0.3,
+        'stream': true,
+      });
+
+    http.StreamedResponse response;
+    try {
+      response = await _http.send(request).timeout(_streamTimeout);
+    } on TimeoutException {
+      throw const LlmException('The AI provider did not answer in time.');
+    } catch (_) {
+      // Never connected: fall back to the non-streaming request.
+      return _translateOneFallback(config: config, id: id, prompt: prompt);
+    }
+
+    if (response.statusCode == 409) {
+      // Model-not-loaded: surface the same error as the non-streaming path.
+      await response.stream.drain<void>().catchError((_) {});
+      throw LlmException(
+        'The server could not load this model (HTTP 409). On oMLX the model '
+        'file or cache may be missing. Try loading it again from the '
+        'server dashboard, or pick a different model in Settings.',
+      );
+    }
+    if (response.statusCode == 400) {
+      // Server rejected the streaming request: fall back to the plain one.
+      await response.stream.drain<void>().catchError((_) {});
+      return _translateOneFallback(config: config, id: id, prompt: prompt);
+    }
+    if (response.statusCode != 200) {
+      final body = await response.stream.bytesToString().timeout(
+        const Duration(seconds: 90),
+      );
+      throw LlmException(
+        'AI provider returned ${response.statusCode}: ${_shortError(body)}',
+      );
+    }
+
+    final accumulated = await readSseDeltas(
+      response.stream.timeout(_streamTimeout),
+      onDelta: onDelta == null
+          ? null
+          : (t) => onDelta(stripMarkup(includeNotes ? splitNote(t).$1 : t)),
+      stopped: stopped,
+    );
+    if (stripMarkup(accumulated).isEmpty) {
+      throw const LlmException(
+        'The AI did not return a translation. Tap the paragraph to retry.',
+      );
+    }
+
+    final (translation, note) = includeNotes
+        ? splitNote(accumulated)
+        : (accumulated, null);
+    return TranslationResult(
+      paragraphId: id,
+      translation: stripMarkup(translation),
+      note: note == null ? null : stripMarkup(note),
+    );
+  }
+
+  /// Non-streaming retry used when the server does not accept streaming.
+  Future<TranslationResult> _translateOneFallback({
+    required LlmConfig config,
+    required String id,
+    required String prompt,
+  }) async {
+    final content = await _chat(
+      config: config,
+      messages: [
+        {
+          'role': 'system',
+          'content': 'You are a professional literary translator inside an ebook reader.',
+        },
+        {'role': 'user', 'content': prompt},
+      ],
+    );
+    // The streaming prompt asks for plain text, but a model may still answer
+    // with the batch JSON shape.
+    TranslationResult? parsed;
+    if (content.contains('"translation"')) {
+      parsed = _parseTranslationResponse(content, [id])[id];
+    }
+    final translation = stripMarkup(parsed?.translation ?? content);
+    if (translation.isEmpty) {
+      throw const LlmException(
+        'The AI did not return a translation. Tap the paragraph to retry.',
+      );
+    }
+    return TranslationResult(
+      paragraphId: id,
+      translation: translation,
+      note: parsed?.note,
+    );
+  }
+
+  /// Parses a server-sent-events body, calling [onDelta] with the accumulated
+  /// text after each `choices[0].delta.content` and returning it at
+  /// `data: [DONE]` (or early once [stopped] turns true). A server that ignores
+  /// `stream: true` and answers with a plain JSON or text body is tolerated.
+  /// Stream errors propagate, so a dropped connection is never mistaken for a
+  /// finished translation.
+  static Future<String> readSseDeltas(
+    Stream<List<int>> byteStream, {
+    void Function(String accumulated)? onDelta,
+    bool Function()? stopped,
+  }) async {
+    final accumulated = StringBuffer();
+    // The body as received, kept only until the first `data:` line shows up.
+    final raw = StringBuffer();
+    var sawData = false;
+    // Not `await for`: leaving it early awaits the cancel, which can hang.
+    final finished = Completer<void>();
+    late final StreamSubscription<String> subscription;
+    void finish([Object? error, StackTrace? trace]) {
+      if (finished.isCompleted) return;
+      unawaited(subscription.cancel());
+      if (error == null) {
+        finished.complete();
+      } else {
+        finished.completeError(error, trace);
+      }
+    }
+
+    subscription = utf8.decoder
+        .bind(byteStream)
+        .transform(const LineSplitter())
+        .listen(
+          (line) {
+            if (finished.isCompleted) return;
+            if (!line.startsWith('data:')) {
+              if (!sawData) raw.writeln(line);
+              return;
+            }
+            sawData = true;
+            final payload = line.substring(5).trim();
+            if (payload == '[DONE]') return finish();
+            final content = _choiceContent(payload);
+            if (content != null && content.isNotEmpty) {
+              accumulated.write(content);
+              onDelta?.call(accumulated.toString());
+            }
+            if (stopped != null && stopped()) finish();
+          },
+          onError: finish,
+          onDone: finish,
+        );
+    await finished.future;
+    if (sawData) return accumulated.toString();
+
+    final body = raw.toString().trim();
+    final start = body.toLowerCase();
+    if (start.startsWith('<!doctype') || start.startsWith('<html')) {
+      throw const LlmException(
+        'The AI provider returned a web page instead of a reply. Check the '
+        'Base URL in Settings.',
+      );
+    }
+    final text = _choiceContent(body) ?? body;
+    if (text.isNotEmpty) onDelta?.call(text);
+    return text;
+  }
+
+  /// `choices[0].delta.content` or `.message.content` of a JSON chunk, or null
+  /// when [payload] is not such a chunk.
+  static String? _choiceContent(String payload) {
+    try {
+      final json = jsonDecode(payload);
+      if (json is! Map) return null;
+      final choices = json['choices'];
+      if (choices is! List || choices.isEmpty) return null;
+      final choice = choices.first;
+      if (choice is! Map) return null;
+      final part = choice['delta'] ?? choice['message'];
+      final content = part is Map ? part['content'] : null;
+      return content is String ? content : null;
+    } on FormatException {
+      return null; // Keep-alives and other non-JSON data lines.
+    }
+  }
+
+  /// A `---` (or longer, or `***`) rule, or a `Note:` line. Models do not keep
+  /// to the exact layout asked for, so it may share a line with the text.
+  static final _noteMark = RegExp(
+    r'\s*(?:-{3,}|\*{3,}|(?<=\n)[ \t*]*note[ \t*]*[:：][*]*)\s*',
+    caseSensitive: false,
+  );
+
+  /// Splits a reply into the translation and the note below it, if any.
+  static (String, String?) splitNote(String reply) {
+    // A mark at the very start is part of the text, not a separator.
+    for (final mark in _noteMark.allMatches(reply)) {
+      if (mark.start == 0) continue;
+      final note = reply.substring(mark.end).trim();
+      return (reply.substring(0, mark.start), note.isEmpty ? null : note);
+    }
+    // Hide a separator that is still being typed.
+    return (reply.replaceFirst(RegExp(r'\n[ \t]*[-*]{1,2}$'), ''), null);
+  }
+
+  /// Removes the markup a model echoes back from the prompt (`<p id="…">`,
+  /// code fences, HTML entities). Also drops a tag that is still being typed,
+  /// so it never flashes in the streaming preview.
+  static String stripMarkup(String text) => text
+      .replaceAll(RegExp(r'```[a-zA-Z]*'), '')
+      .replaceAll(
+        RegExp(r'</?(p|div|span|br|html|body)\b[^<>]*>', caseSensitive: false),
+        '',
+      )
+      .replaceFirst(
+        RegExp(r'<(/?(p|div|span|br)?|/?(p|div|span|br)\s[^<>]*)$'),
+        '',
+      )
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&amp;', '&')
+      .trim();
 }
 
 class LlmException implements Exception {

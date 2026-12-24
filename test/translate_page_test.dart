@@ -57,20 +57,22 @@ class _Provider {
       m.group(1)!,
   ];
 
+  // The client POSTs stream: true and serves streamed SSE deltas verbatim
+  // as the single-sentence translation, so the mock serves plain-text SSE
+  // deltas — no batch JSON wrapper.
   void answer(int i, String text) => requests[i].reply.complete(
     http.Response(
-      jsonEncode({
+      'data: '
+      '${jsonEncode({
         'choices': [
           {
-            'message': {
-              'content': jsonEncode([
-                {'id': idsOf(i).single, 'translation': text},
-              ]),
-            },
+            'delta': {'content': text},
           },
         ],
-      }),
+      })}\n\n'
+      'data: [DONE]\n',
       200,
+      headers: {'content-type': 'text/event-stream; charset=utf-8'},
     ),
   );
 }
@@ -122,30 +124,33 @@ void main() {
     expect(state.translating, isFalse);
   });
 
-  test('turning the page starts the new page while a reply is pending', () async {
-    final first = translate(0, [0, 1]);
-    await pumpEventQueue();
-    state.cancelTranslation();
-    expect(state.translating, isFalse);
-    expect(state.loadingParagraphs, isEmpty);
+  test(
+    'turning the page starts the new page while a reply is pending',
+    () async {
+      final first = translate(0, [0, 1]);
+      await pumpEventQueue();
+      state.cancelTranslation();
+      expect(state.translating, isFalse);
+      expect(state.loadingParagraphs, isEmpty);
 
-    final second = translate(0, [2, 3]);
-    await pumpEventQueue();
-    expect(provider.idsOf(1), ['p-2']);
+      final second = translate(0, [2, 3]);
+      await pumpEventQueue();
+      expect(provider.idsOf(1), ['p-2']);
 
-    // The old page's paragraph is kept, but its run goes no further.
-    provider.answer(0, 'Alpha un.');
-    expect(await first, isFalse);
-    expect(state.chapterTranslations['p-0']?.translation, 'Alpha un.');
-    expect(state.translating, isTrue);
-    expect(state.loadingParagraphs, {'p-2', 'p-3'});
+      // The old page's paragraph is kept, but its run goes no further.
+      provider.answer(0, 'Alpha un.');
+      expect(await first, isFalse);
+      expect(state.chapterTranslations['p-0']?.translation, 'Alpha un.');
+      expect(state.translating, isTrue);
+      expect(state.loadingParagraphs, {'p-2', 'p-3'});
 
-    provider.answer(1, 'Alpha trois.');
-    await pumpEventQueue();
-    provider.answer(2, 'Alpha quatre.');
-    expect(await second, isTrue);
-    expect(state.chapterTranslations.keys.toSet(), {'p-0', 'p-2', 'p-3'});
-  });
+      provider.answer(1, 'Alpha trois.');
+      await pumpEventQueue();
+      provider.answer(2, 'Alpha quatre.');
+      expect(await second, isTrue);
+      expect(state.chapterTranslations.keys.toSet(), {'p-0', 'p-2', 'p-3'});
+    },
+  );
 
   test('a late reply never lands in another chapter or its cache', () async {
     final page = translate(0, [0]);
@@ -171,20 +176,32 @@ void main() {
 
   group('sentences', () {
     const text = 'The door was open. Nobody was inside. She waited there.';
-    Future<bool> page() => state.translatePage(_parsed, 0, ['p-0'], {'p-0': text});
+    Future<bool> page() =>
+        state.translatePage(_parsed, 0, ['p-0'], {'p-0': text});
 
     test('each sentence is shown as soon as it is translated', () async {
       final run = page();
       await pumpEventQueue();
-      expect(provider.requests.single.prompt, contains('>The door was open.</p>'));
+      // The client emits '<p id="...">\n<sentence>\n</p>', so match the
+      // id tag and the sentence on its own line instead of '>…</p>'.
+      expect(
+        provider.requests.single.prompt,
+        contains('<p id="p-0">\nThe door was open.\n</p>'),
+      );
       expect(state.partialFor('p-0'), isNull);
 
       provider.answer(0, 'Un.');
       await pumpEventQueue();
       expect(state.partialFor('p-0')?.translation, 'Un.');
       expect(state.chapterTranslations, isEmpty);
-      expect(provider.requests[1].prompt, contains('>Nobody was inside.</p>'));
-      expect(provider.requests[1].prompt, contains('The door was open.\n=>\nUn.'));
+      expect(
+        provider.requests[1].prompt,
+        contains('<p id="p-0">\nNobody was inside.\n</p>'),
+      );
+      expect(
+        provider.requests[1].prompt,
+        contains('The door was open.\n=>\nUn.'),
+      );
 
       provider.answer(1, 'Deux.');
       await pumpEventQueue();
@@ -203,24 +220,30 @@ void main() {
       ]);
     });
 
-    test('coming back continues at the next sentence, without repeats', () async {
-      final first = page();
-      await pumpEventQueue();
-      provider.answer(0, 'Un.');
-      await pumpEventQueue();
-      state.cancelTranslation();
-      final second = page();
-      await pumpEventQueue();
-      // Both runs wait for sentence two; only one reply is used.
-      expect(provider.requests, hasLength(3));
-      provider.answer(1, 'Deux.');
-      expect(await first, isFalse);
-      provider.answer(2, 'Deux bis.');
-      await pumpEventQueue();
-      provider.answer(3, 'Trois.');
-      expect(await second, isTrue);
-      expect(state.chapterTranslations['p-0']?.translation, 'Un. Deux. Trois.');
-    });
+    test(
+      'coming back continues at the next sentence, without repeats',
+      () async {
+        final first = page();
+        await pumpEventQueue();
+        provider.answer(0, 'Un.');
+        await pumpEventQueue();
+        state.cancelTranslation();
+        final second = page();
+        await pumpEventQueue();
+        // Both runs wait for sentence two; only one reply is used.
+        expect(provider.requests, hasLength(3));
+        provider.answer(1, 'Deux.');
+        expect(await first, isFalse);
+        provider.answer(2, 'Deux bis.');
+        await pumpEventQueue();
+        provider.answer(3, 'Trois.');
+        expect(await second, isTrue);
+        expect(
+          state.chapterTranslations['p-0']?.translation,
+          'Un. Deux. Trois.',
+        );
+      },
+    );
 
     test('glossary terms are restored in every sentence', () async {
       await state.saveGlossary(
