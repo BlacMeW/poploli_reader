@@ -32,6 +32,7 @@ class SettingsRepository {
   static const _glossaryPrefix = 'poploli.glossary.';
   static const _notesPrefix = 'poploli.notes.';
   static const _flagsPrefix = 'poploli.flags.';
+  static const _wordsPrefix = 'poploli.words.';
   static const _kindPrefix = 'poploli.kind.';
   static const _kTranslationStyle = 'poploli.translationStyle';
 
@@ -86,6 +87,7 @@ class SettingsRepository {
       '$_glossaryPrefix$id',
       '$_notesPrefix$id',
       '$_flagsPrefix$id.',
+      '$_wordsPrefix$id.',
       '$_kindPrefix$id',
     ];
     final keys = prefs
@@ -320,6 +322,27 @@ class SettingsRepository {
     }
   }
 
+  /// The book's index of word meanings in [language].
+  Future<Map<String, String>> loadWords(String bookId, String language) async {
+    final prefs = await _ensure();
+    final raw = prefs.getString('$_wordsPrefix$bookId.$language');
+    if (raw == null) return {};
+    try {
+      return Map<String, String>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveWords(
+    String bookId,
+    String language,
+    Map<String, String> words,
+  ) async {
+    final prefs = await _ensure();
+    await prefs.setString('$_wordsPrefix$bookId.$language', jsonEncode(words));
+  }
+
   /// Removes every saved translation and flag of a book, in all languages,
   /// models and styles.
   Future<void> removeBookTranslations(String bookId) async {
@@ -327,7 +350,8 @@ class SettingsRepository {
     final keys = prefs.getKeys().where(
       (k) =>
           k.startsWith('$_cachePrefix$bookId.') ||
-          k.startsWith('$_flagsPrefix$bookId.'),
+          k.startsWith('$_flagsPrefix$bookId.') ||
+          k.startsWith('$_wordsPrefix$bookId.'),
     );
     for (final key in keys.toList()) {
       await prefs.remove(key);

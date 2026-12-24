@@ -704,6 +704,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
     try {
       await state.translateParagraph(id, text);
+      unawaited(state.indexWords([text]));
     } on LlmException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -1002,6 +1003,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     try {
       final finished = await state.translatePage(parsed, index, ids, texts);
       if (!mounted || !finished) return;
+      unawaited(state.indexWords(texts.values));
       final turned = _pageWaiting;
       if (turned) {
         // The reader is on another page by now: translate that one.

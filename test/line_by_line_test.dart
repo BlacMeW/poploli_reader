@@ -122,6 +122,20 @@ void main() {
     await answer('Deux.');
     await answer('Trois.');
     await answer('Quatre.');
+    // After the page translation the reader indexes the page's words in the
+    // background, which fires its own request. Answer it so the stream
+    // completes and no timeout timer is left pending.
+    if (!replies.last.isCompleted) {
+      replies.last.complete(
+        http.Response(
+          'data: '
+          '${jsonEncode({'choices': [{'delta': {'content': ''}}]})}\n\n'
+          'data: [DONE]\n',
+          200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
+        ),
+      );
+    }
     await tester.pumpAndSettle();
     expect(lines(), [
       'The door was open.',

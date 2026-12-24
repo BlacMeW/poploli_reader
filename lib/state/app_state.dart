@@ -16,6 +16,7 @@ import '../services/sentence_splitter.dart';
 import '../services/settings_repository.dart';
 import '../services/style_rules.dart';
 import '../services/translation_validators.dart';
+import '../services/word_list.dart';
 
 /// One paragraph being translated sentence by sentence.
 class _PartialTranslation {
@@ -694,31 +695,71 @@ class AppState extends ChangeNotifier {
 
   static bool _never() => false;
 
-  /// Words already looked up, by model, language, word and passage.
-  final Map<String, Future<String>> _wordMeanings = {};
+  /// The open book's index of word meanings, and the book and language it is
+  /// for. Built after translating, so hovering never calls the model.
+  Map<String, String> _words = {};
+  String _wordsFor = '';
+  final Set<String> _wordQueue = {};
+  bool _indexing = false;
+
+  /// Small enough that a page translation asked for meanwhile waits briefly.
+  static const _wordBatch = 20;
 
   /// What [word] of the original text means: the glossary's translation, else
-  /// the model's. Null when there is neither.
-  Future<String>? lookupWord(String word, String passage) {
+  /// the index's. Null when neither has it.
+  String? lookupWord(String word) {
     for (final entry in _glossary.entries) {
       final match = entry.toRegExp()?.firstMatch(word);
-      if (match != null && match.group(0) == word) {
-        return Future.value(entry.target);
-      }
+      if (match != null && match.group(0) == word) return entry.target;
     }
-    if (!aiConfigured) return null;
-    final key = [
-      _llmConfig.model,
-      _llmConfig.targetLanguageName,
-      word.toLowerCase(),
-      passage,
-    ].join('\n');
-    return _wordMeanings[key] ??= llm
-        .lookupWord(config: _requestConfig, word: word, passage: passage)
-        .onError<Object>((error, stack) {
-          _wordMeanings.remove(key); // Ask again next time.
-          Error.throwWithStackTrace(error, stack);
-        });
+    final language = _llmConfig.targetLanguageName;
+    if (_wordsFor != '${_currentBook?.id}.$language') return null;
+    return _words[word.toLowerCase()];
+  }
+
+  /// Adds the words of [texts] to the index, in the background. Waits while a
+  /// translation is running; what is left is taken up on the next call.
+  Future<void> indexWords(Iterable<String> texts) async {
+    final book = _currentBook;
+    if (book == null || !aiConfigured) return;
+    final language = _llmConfig.targetLanguageName;
+    final key = '${book.id}.$language';
+    if (_wordsFor != key) {
+      _wordsFor = key;
+      _wordQueue.clear();
+      _words = {};
+      final saved = await repo.loadWords(book.id, language);
+      if (_wordsFor != key) return;
+      _words = {...saved, ..._words};
+    }
+    _wordQueue.addAll(
+      indexableWords(texts).where((word) => !_words.containsKey(word)),
+    );
+    if (_indexing) return;
+    _indexing = true;
+    try {
+      while (_wordQueue.isNotEmpty &&
+          !_translating &&
+          _loadingParagraphs.isEmpty &&
+          _wordsFor == key &&
+          _currentBook?.id == book.id &&
+          _llmConfig.targetLanguageName == language) {
+        final batch = _wordQueue.take(_wordBatch).toList();
+        final found = await llm.translateWords(
+          config: _requestConfig,
+          words: batch,
+        );
+        if (_wordsFor != key) break;
+        _wordQueue.removeAll(batch);
+        if (found.isEmpty) continue;
+        _words.addAll(found);
+        await repo.saveWords(book.id, language, _words);
+      }
+    } catch (_) {
+      // The index is an extra: try again after the next translation.
+    } finally {
+      _indexing = false;
+    }
   }
 
   /// Publishes the in-flight sentence text for the typewriter preview.
@@ -859,6 +900,7 @@ class AppState extends ChangeNotifier {
             sentence: sentence,
             includeNotes: _showNotes,
             context: context,
+            stopped: stopped,
             onDelta: (text) => _updateStreaming(id, text),
           );
           if (result.translation.trim().isEmpty) {
@@ -891,7 +933,7 @@ class AppState extends ChangeNotifier {
   TranslatedPair? _sentencesBefore(_PartialTranslation partial) {
     final pairs = partial.pairs;
     if (pairs.isEmpty) return null;
-    final last = pairs.sublist(pairs.length > 4 ? pairs.length - 4 : 0);
+    final last = pairs.sublist(pairs.length > 2 ? pairs.length - 2 : 0);
     return (
       source: last.map((p) => p.source).join(' '),
       translation: _joinSentences(last.map((p) => p.translation)),

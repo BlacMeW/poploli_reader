@@ -8,9 +8,9 @@ import 'dart:convert';
 
 typedef TranslatedPair = ({String source, String translation});
 
-const int defaultMemoryPairs = 4;
+const int defaultMemoryPairs = 2;
 const int maxMemoryPairs = 8;
-const int memoryPairChars = 3000;
+const int memoryPairChars = 1200;
 const int notesLimit = 1500;
 
 /// Collects up to [count] previously translated paragraphs before [index].
