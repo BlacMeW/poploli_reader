@@ -386,6 +386,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   @override
   void dispose() {
     _autoTranslateTimer?.cancel();
+    _autoAdvanceTimer?.cancel();
     _scrollController.dispose();
     super.dispose();
   }
@@ -433,6 +434,37 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (!state.autoTranslate || !state.aiConfigured) return;
     _autoTranslateTimer = Timer(const Duration(milliseconds: 400), () {
       if (mounted) _translateCurrentPage(showCompletionSnackBar: false);
+    });
+  }
+
+  Timer? _autoAdvanceTimer;
+
+  /// After a page finished translating on its own, briefly shows the result
+  /// and then turns to the next page, so auto-translation walks through the
+  /// whole book without the reader touching anything. Stops at the end of
+  /// the book; any manual page turn or setting change cancels the pause.
+  void _maybeAutoAdvanceAfterAutoTranslate() {
+    _autoAdvanceTimer?.cancel();
+    final state = context.read<AppState>();
+    if (!state.autoTranslate || !state.aiConfigured || !mounted) return;
+    final chapter = state.currentChapterIndex;
+    final page = _pageIndex;
+    _autoAdvanceTimer = Timer(const Duration(seconds: 2), () {
+      if (!mounted) return;
+      final current = context.read<AppState>();
+      if (!current.autoTranslate || !current.aiConfigured) return;
+      // A manual page change took over while waiting.
+      if (current.currentChapterIndex != chapter || _pageIndex != page) {
+        return;
+      }
+      final chapters = current.parsedBook?.chapters.length ?? 0;
+      if (current.currentChapterIndex < chapters - 1 &&
+          _pageIndex >= _unitCount() - 1) {
+        _goToChapter(chapter + 1);
+      } else if (_pageIndex < _unitCount() - 1) {
+        _turnPage(forward: true);
+      }
+      // Otherwise: last page of the last chapter — nothing left to do.
     });
   }
 
@@ -489,6 +521,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _goToChapter(int index, {bool atLastPage = false}) {
+    _autoAdvanceTimer?.cancel();
     final state = context.read<AppState>();
     if (state.translating) state.cancelTranslation();
     state.goToChapter(index);
@@ -516,6 +549,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   /// swipes and the keyboard alike. Past the chapter's last page the next
   /// chapter opens; before its first page, the previous chapter's last page.
   void _turnPage({required bool forward}) {
+    _autoAdvanceTimer?.cancel();
     if (!_canTurnPage(forward: forward)) return;
     final state = context.read<AppState>();
     final target = _pageIndex + (forward ? 1 : -1);
@@ -808,7 +842,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
     };
     try {
       final finished = await state.translatePage(parsed, index, ids, texts);
-      if (!mounted || !finished || !showCompletionSnackBar) return;
+      if (!mounted || !finished) return;
+      if (!showCompletionSnackBar) {
+        // Auto-translated page: hand the reader over to the next page.
+        _maybeAutoAdvanceAfterAutoTranslate();
+        return;
+      }
       final failed = ids.where((id) => state.errorFor(id) != null).length;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
