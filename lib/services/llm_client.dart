@@ -203,30 +203,36 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
     return content;
   }
 
-  /// A short dictionary meaning of [word] as it is used in [passage].
-  Future<String> lookupWord({
+  /// The meanings of [words] in the target language, asked for as one numbered
+  /// list, which translation-only models follow too. Words the reply skips are
+  /// left out.
+  Future<Map<String, String>> translateWords({
     required LlmConfig config,
-    required String word,
-    required String passage,
+    required List<String> words,
   }) async {
+    final list = [for (final (i, word) in words.indexed) '${i + 1}. $word']
+        .join('\n');
     final content = await _chat(
       config: config,
       messages: [
         {
-          'role': 'system',
-          'content':
-              'You are a bilingual dictionary inside an ebook reader. Answer '
-              'only with what the word means in this passage, written in '
-              '${config.targetLanguageName}, in at most 12 words. No '
-              'explanation, no markdown.',
-        },
-        {
           'role': 'user',
-          'content': 'Passage:\n"""\n$passage\n"""\n\nWord: $word',
+          'content':
+              'Translate each line into ${config.targetLanguageName}. Keep the '
+              'same numbering, one line each.\n\n$list',
         },
       ],
     );
-    return stripMarkup(content);
+    final meanings = <String, String>{};
+    final numbered = RegExp(r'^\s*(\d+)\s*[.)။၊]\s*(.+)$', multiLine: true);
+    for (final match in numbered.allMatches(content)) {
+      final i = int.parse(match[1]!) - 1;
+      final meaning = stripMarkup(match[2]!);
+      if (i >= 0 && i < words.length && meaning.isNotEmpty) {
+        meanings[words[i]] = meaning;
+      }
+    }
+    return meanings;
   }
 
   Future<String> _chat({
@@ -383,7 +389,8 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
   void dispose() => _http.close();
 
   /// Longest wait for the reply to start, and between two chunks of it.
-  static const _streamTimeout = Duration(seconds: 90);
+  static const _streamTimeout = Duration(seconds: 45);
+  static const _streamTotalTimeout = Duration(seconds: 90);
 
   /// Streams a single-paragraph translation over SSE and returns the full
   /// [TranslationResult] once generation finishes. [onDelta], when provided,
@@ -522,6 +529,7 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
           ? null
           : (t) => onDelta(stripMarkup(includeNotes ? splitNote(t).$1 : t)),
       stopped: stopped,
+      maxDuration: _streamTotalTimeout,
     );
     if (stripMarkup(accumulated).isEmpty) {
       throw const LlmException(
@@ -584,7 +592,9 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
     Stream<List<int>> byteStream, {
     void Function(String accumulated)? onDelta,
     bool Function()? stopped,
+    Duration? maxDuration,
   }) async {
+    final stopwatch = maxDuration == null ? null : (Stopwatch()..start());
     final accumulated = StringBuffer();
     // The body as received, kept only until the first `data:` line shows up.
     final raw = StringBuffer();
@@ -620,7 +630,12 @@ ${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
               accumulated.write(content);
               onDelta?.call(accumulated.toString());
             }
-            if (stopped != null && stopped()) finish();
+            if (stopped != null && stopped()) return finish();
+            if (stopwatch != null && stopwatch.elapsed >= maxDuration!) {
+              return finish(
+                const LlmException('The AI provider did not finish in time.'),
+              );
+            }
           },
           onError: finish,
           onDone: finish,

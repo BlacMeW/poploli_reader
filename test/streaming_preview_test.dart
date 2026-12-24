@@ -270,7 +270,16 @@ void main() {
       final state = AppState(
         repo: SettingsRepository(),
         llm: LlmClient(
-          httpClient: MockClient.streaming((_, _) async {
+          httpClient: MockClient.streaming((request, bodyStream) async {
+            final body = jsonDecode(
+              await utf8.decodeStream(bodyStream),
+            ) as Map<String, dynamic>;
+            if (body['stream'] != true) {
+              return http.StreamedResponse(
+                Stream.value(utf8.encode('{"choices":[{"message":{"content":"{}"}}]}')),
+                200,
+              );
+            }
             controller = StreamController<List<int>>();
             return http.StreamedResponse(controller.stream, 200);
           }),

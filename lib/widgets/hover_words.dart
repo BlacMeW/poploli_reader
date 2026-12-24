@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
 
+import '../services/word_list.dart';
 import '../state/app_state.dart';
 
 /// Shows what a word of the original text means when the mouse rests on it.
@@ -19,21 +20,15 @@ class HoverWords extends StatefulWidget {
 }
 
 class _HoverWordsState extends State<HoverWords> {
-  /// Letters, with apostrophes or hyphens inside ("don't", "well-known").
-  static final _word = RegExp(
-    r"[\p{L}\p{M}]+(?:['’\-][\p{L}\p{M}]+)*",
-    unicode: true,
-  );
-
-  /// Long enough that moving across a line asks for nothing.
-  static const _rest = Duration(milliseconds: 450);
+  /// Long enough that moving across a line shows nothing.
+  static const _rest = Duration(milliseconds: 250);
   static const _popupWidth = 280.0;
 
   final _popup = OverlayPortalController();
   Timer? _timer;
   TextRange? _range;
   Offset _at = Offset.zero;
-  Future<String>? _meaning;
+  String _meaning = '';
 
   @override
   void didUpdateWidget(HoverWords old) {
@@ -70,7 +65,7 @@ class _HoverWordsState extends State<HoverWords> {
     final editable = _editable(context.findRenderObject());
     if (editable == null) return null;
     final offset = editable.getPositionForPoint(position).offset;
-    for (final match in _word.allMatches(widget.text)) {
+    for (final match in wordPattern.allMatches(widget.text)) {
       if (match.start > offset) break;
       if (match.end < offset) continue;
       final local = editable.globalToLocal(position);
@@ -94,12 +89,9 @@ class _HoverWordsState extends State<HoverWords> {
     _timer = Timer(_rest, () {
       final meaning = context.read<AppState>().lookupWord(
         range.textInside(widget.text),
-        widget.text,
       );
       if (meaning == null) return;
-      setState(() {
-        _meaning = meaning;
-      });
+      setState(() => _meaning = meaning);
       _popup.show();
     });
   }
@@ -129,28 +121,23 @@ class _HoverWordsState extends State<HoverWords> {
             borderRadius: BorderRadius.circular(10),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: FutureBuilder<String>(
-                future: _meaning,
-                builder: (context, snapshot) => Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      range.textInside(widget.text),
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: scheme.primary,
-                      ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    range.textInside(widget.text),
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.primary,
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      snapshot.connectionState != ConnectionState.done
-                          ? '…'
-                          : snapshot.data ?? 'Could not look this word up.',
-                      style: TextStyle(color: scheme.onSurface, height: 1.5),
-                    ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _meaning,
+                    style: TextStyle(color: scheme.onSurface, height: 1.5),
+                  ),
+                ],
               ),
             ),
           ),

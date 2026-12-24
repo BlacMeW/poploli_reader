@@ -14,7 +14,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  testWidgets('resting the mouse on a word shows its meaning, asked once', (
+  testWidgets('the mouse shows an indexed meaning without calling the model', (
     tester,
   ) async {
     SharedPreferences.setMockInitialValues({});
@@ -30,7 +30,7 @@ void main() {
             jsonEncode({
               'choices': [
                 {
-                  'message': {'content': 'a greeting'},
+                  'message': {'content': '1. a greeting\n2. the earth'},
                 },
               ],
             }),
@@ -48,6 +48,20 @@ void main() {
       ),
     );
     const text = 'Hello world.';
+    // Opening a book touches the disk, which the fake clock never finishes.
+    await tester.runAsync(() async {
+      await state.openBook(
+        Book(
+          id: 'hover',
+          title: 'B',
+          filePath: '/nonexistent/b.txt',
+          format: BookFormat.txt,
+          addedAt: DateTime(2026),
+        ),
+      );
+      await state.indexWords([text]);
+    });
+    expect(asked.single, contains('1. hello\n2. world'));
     await tester.pumpWidget(
       ChangeNotifierProvider.value(
         value: state,
@@ -71,15 +85,18 @@ void main() {
     await rest(start + const Offset(10, 8));
     expect(find.text('Hello'), findsOneWidget);
     expect(find.text('a greeting'), findsOneWidget);
-    expect(asked.single, contains('Word: Hello'));
 
     // Off the text: the popup goes.
     await rest(const Offset(700, 500));
     expect(find.text('a greeting'), findsNothing);
 
-    await rest(start + const Offset(10, 8));
-    expect(find.text('a greeting'), findsOneWidget);
+    // Hovering asked the model nothing, and indexed words are not asked again.
+    await state.indexWords([text]);
     expect(asked, hasLength(1));
+    expect(
+      (await state.repo.loadWords('hover', 'French'))['world'],
+      'the earth',
+    );
     await mouse.removePointer();
   });
 }
