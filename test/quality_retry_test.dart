@@ -61,20 +61,16 @@ class _Provider {
       m.group(1)!,
   ];
 
+  // The client POSTs stream: true and returns the streamed text verbatim as
+  // the single-sentence translation, so the mock serves an SSE delta whose
+  // content is the plain translation text itself (no batch JSON wrapper).
   void answer(int i, String text) => requests[i].reply.complete(
     http.Response(
-      jsonEncode({
-        'choices': [
-          {
-            'message': {
-              'content': jsonEncode([
-                {'id': idsOf(i).single, 'translation': text},
-              ]),
-            },
-          },
-        ],
-      }),
+      'data: '
+      '${jsonEncode({'choices': [{'delta': {'content': text}}]})}\n\n'
+      'data: [DONE]\n',
       200,
+      headers: {'content-type': 'text/event-stream; charset=utf-8'},
     ),
   );
 }

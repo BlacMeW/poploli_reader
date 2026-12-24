@@ -157,6 +157,32 @@ void main() {
       expect(numbersMatch('No digits here at all.', 'No digits here at all.'), isTrue);
       expect(numbersMatch('No digits here at all.', 'Output with 7.'), isTrue);
     });
+
+    test('digit grouping is a formatting difference, not a mismatch', () {
+      expect(
+        numbersMatch('The total is 1,000 dollars.', 'The total is 1000 dollars.'),
+        isTrue,
+      );
+      expect(numbersMatch('12,345,678 items', '12345678 items'), isTrue);
+    });
+
+    test('fullwidth digits match ASCII digits', () {
+      expect(numbersMatch('Built in １９７０.', 'Built in 1970.'), isTrue);
+    });
+
+    test('spelled-out numbers fold to digits', () {
+      expect(numbersMatch('He spent 1,000 dollars.', 'He spent one thousand dollars.'), isTrue);
+      expect(numbersMatch('Page 21 has the map.', 'Page twenty-one has the map.'), isTrue);
+      expect(
+        numbersMatch('We had 1234 people.', 'We had one thousand two hundred thirty-four people.'),
+        isTrue,
+      );
+    });
+
+    test('normalization still catches real number changes', () {
+      expect(numbersMatch('The total is 1,000 dollars.', 'The total is 100 dollars.'), isFalse);
+      expect(numbersMatch('He spent 1,000 dollars.', 'He spent two thousand dollars.'), isFalse);
+    });
   });
 
   group('validate', () {

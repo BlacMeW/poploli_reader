@@ -458,6 +458,18 @@ class AppState extends ChangeNotifier {
   final Set<String> _loadingParagraphs = {};
   Set<String> get loadingParagraphs => Set.unmodifiable(_loadingParagraphs);
 
+  /// Live streaming-translation state: while the AI types out one sentence the
+  /// raw (still masked) text accumulates per paragraph id so the reader can
+  /// show concurrent typewriter previews.
+  final Map<String, String> _streamingTranslations = {};
+  String? streamingFor(String paragraphId) =>
+      _streamingTranslations[paragraphId];
+
+  /// Keeps the typed preview smooth without flooding the widget tree: at most
+  /// one rebuild per [kStreamNotifyInterval].
+  static const Duration kStreamNotifyInterval = Duration(milliseconds: 120);
+  DateTime? _lastStreamNotify;
+
   final Map<String, String> _paragraphErrors = {};
   String? errorFor(String paragraphId) => _paragraphErrors[paragraphId];
 
@@ -638,6 +650,8 @@ class AppState extends ChangeNotifier {
     _loadingParagraphs.removeAll(_runParagraphs);
     _runParagraphs = const <String>{};
     _currentChunkParagraphs = const <String>{};
+    _streamingTranslations.clear();
+    _lastStreamNotify = null;
     _translationProgress = null;
     _translationDoneParagraphs = 0;
     _translationTotalParagraphs = 0;
@@ -672,12 +686,60 @@ class AppState extends ChangeNotifier {
     } finally {
       if (identical(chapterMap, _chapterTranslations)) {
         _loadingParagraphs.remove(paragraphId);
+        _streamingTranslations.remove(paragraphId);
         notifyListeners();
       }
     }
   }
 
   static bool _never() => false;
+
+  /// Words already looked up, by model, language, word and passage.
+  final Map<String, Future<String>> _wordMeanings = {};
+
+  /// What [word] of the original text means: the glossary's translation, else
+  /// the model's. Null when there is neither.
+  Future<String>? lookupWord(String word, String passage) {
+    for (final entry in _glossary.entries) {
+      final match = entry.toRegExp()?.firstMatch(word);
+      if (match != null && match.group(0) == word) {
+        return Future.value(entry.target);
+      }
+    }
+    if (!aiConfigured) return null;
+    final key = [
+      _llmConfig.model,
+      _llmConfig.targetLanguageName,
+      word.toLowerCase(),
+      passage,
+    ].join('\n');
+    return _wordMeanings[key] ??= llm
+        .lookupWord(config: _requestConfig, word: word, passage: passage)
+        .onError<Object>((error, stack) {
+          _wordMeanings.remove(key); // Ask again next time.
+          Error.throwWithStackTrace(error, stack);
+        });
+  }
+
+  /// Publishes the in-flight sentence text for the typewriter preview.
+  /// Rebuilds are throttled so a fast stream does not flood the widget tree;
+  /// the final text is always published by the surrounding notifyListeners.
+  void _updateStreaming(String paragraphId, String accumulated) {
+    _streamingTranslations[paragraphId] = accumulated;
+    final now = DateTime.now();
+    final last = _lastStreamNotify;
+    if (last == null || now.difference(last) >= kStreamNotifyInterval) {
+      _lastStreamNotify = now;
+      notifyListeners();
+    }
+  }
+
+  void _clearStreaming(String paragraphId) {
+    _streamingTranslations.remove(paragraphId);
+    if (_streamingTranslations.isEmpty) {
+      _lastStreamNotify = null;
+    }
+  }
 
   /// Translates [text] sentence-by-sentence into `_partials[id]` so the reader
   /// can render completed sentences while later ones are still in flight.
@@ -788,34 +850,39 @@ class AppState extends ChangeNotifier {
       return TranslationResult(paragraphId: id, translation: sentence);
     }
     var context = memoryContext;
-    for (var attempt = 1; ; attempt++) {
-      try {
-        final results = await llm.translateBatch(
-          config: _requestConfig,
-          paragraphs: {id: sentence},
-          includeNotes: _showNotes,
-          context: context,
-        );
-        final result = results[id];
-        if (result == null || result.translation.trim().isEmpty) {
-          throw const LlmException(
-            'The AI did not return a translation. Tap the paragraph to retry.',
+    try {
+      for (var attempt = 1; ; attempt++) {
+        try {
+          final result = await llm.translateOneStreaming(
+            config: _requestConfig,
+            id: id,
+            sentence: sentence,
+            includeNotes: _showNotes,
+            context: context,
+            onDelta: (text) => _updateStreaming(id, text),
           );
+          if (result.translation.trim().isEmpty) {
+            throw const LlmException(
+              'The AI did not return a translation. Tap the paragraph to retry.',
+            );
+          }
+          return result;
+        } catch (e) {
+          if (stopped()) return null;
+          if (_isContextOverflow(e)) {
+            // A sentence is short, so the context is what does not fit.
+            if (context == null) rethrow;
+            context = null;
+            continue;
+          }
+          if (attempt >= 3) rethrow;
+          onRetry?.call(attempt);
+          await Future<void>.delayed(Duration(seconds: attempt));
+          if (stopped()) return null;
         }
-        return result;
-      } catch (e) {
-        if (stopped()) return null;
-        if (_isContextOverflow(e)) {
-          // A sentence is short, so the context is what does not fit.
-          if (context == null) rethrow;
-          context = null;
-          continue;
-        }
-        if (attempt >= 3) rethrow;
-        onRetry?.call(attempt);
-        await Future<void>.delayed(Duration(seconds: attempt));
-        if (stopped()) return null;
       }
+    } finally {
+      _clearStreaming(id);
     }
   }
 
@@ -1172,14 +1239,15 @@ class AppState extends ChangeNotifier {
     // Another chapter was opened while this one was loading.
     if (!identical(chapterMap, _chapterTranslations)) return;
     if (cached != null) chapterMap.addAll(cached);
-    // Restore validation flags so the flagged-only filter survives reloads.
-    // Detailed issues stay empty until the chapter is re-validated.
-    final flagIds = await repo.loadFlags(b.id, chapterId);
-    if (!identical(chapterMap, _chapterTranslations)) return;
-    // Flags are kept per chapter; one of another variant has nothing to show.
-    _flaggedParagraphs = flagIds.where(chapterMap.containsKey).toSet();
+    // Cached validator flags are intentionally NOT restored: they were saved
+    // under an older validation pass and may be stale (e.g. flagged by a rule
+    // that has since been relaxed). Flags regenerate from scratch: term
+    // consistency runs below, paragraph validation runs on (re)translation.
+    // Persisting the fresh set also corrects the stale flags on disk.
+    _flaggedParagraphs = {};
     _paragraphIssues.clear();
     _runTermConsistency();
+    unawaited(_persistFlags());
     notifyListeners();
   }
 

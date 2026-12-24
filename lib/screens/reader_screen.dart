@@ -16,6 +16,7 @@ import '../services/spread_paginator.dart';
 import '../services/style_rules.dart';
 import '../state/app_state.dart';
 import '../widgets/glossary_sheet.dart';
+import '../widgets/hover_words.dart';
 import '../widgets/page_swipe_detector.dart';
 import '../widgets/translation_style_options.dart';
 import 'settings_screen.dart';
@@ -181,6 +182,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
       s.showNotes,
       withTranslation,
       if (withTranslation) s.chapterTranslations.length,
+      // A translation being typed pushes text onto the next page, so lay out
+      // again about every line of it.
+      for (final id in s.loadingParagraphs)
+        if (s.partialFor(id) != null || s.streamingFor(id) != null)
+          '$id:${s.partialFor(id)?.sentences.length}:'
+              '${(s.streamingFor(id)?.length ?? 0) ~/ 24}',
       _pageMetrics,
       _imageAspect.length,
       if (s.flaggedOnly) indices,
@@ -334,25 +341,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
     };
     double notes(int n) => s.showNotes ? n * 17.0 : 0;
 
-    final pairHeights = <(int, int), double>{};
-    double pairHeight(int p, int i) => pairHeights.putIfAbsent((p, i), () {
-      final (source, length) = measure(sentences[p]![i], width);
-      final translated = s.chapterTranslations['p-$p']?.sentences;
-      if (translated != null && i < translated.length) {
-        final transStyle = style.copyWith(
-          fontSize: s.fontSize * 0.95,
-          height: s.lineHeight,
-        );
-        final (transH, _) = measure(
-          translated[i].translation,
-          width,
-          customStyle: transStyle,
-        );
-        return source + 2 + transH + 14;
-      }
-      final lines = (length * 0.95 * growth / width).ceil();
-      return source + 2 + lines * line * 0.95 + 14;
-    });
+    final transStyle = style.copyWith(
+      fontSize: s.fontSize * 0.95,
+      height: s.lineHeight,
+    );
+    double translationHeight(String text) =>
+        measure(text, width, customStyle: transStyle).$1;
 
     final heights = <(int, int, int), double>{};
     double heightOf(
@@ -369,11 +363,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
         return measure(part, width).$1 + padding;
       }
       if (lineByLine) {
-        // Match what _LineByLine actually renders: the finished/partial
-        // sentence pairs, one "Translating…" row for the sentence in flight,
-        // and ONE plain block joining the remaining sentences — instead of
-        // a speculative pair height per sentence, which used to push the
-        // tail onto the next page while the paragraph was still loading.
+        // Match what _LineByLine renders: the translated sentences, the one
+        // being translated, and ONE plain block of the sentences after it.
         final loading = s.loadingParagraphs.contains('p-$p');
         final finished = s.chapterTranslations['p-$p'];
         final pairs =
@@ -386,20 +377,32 @@ class _ReaderScreenState extends State<ReaderScreen> {
           return measure(part, width).$1 + padding;
         }
         var height = padding;
-        final shown = min(pairs.length, max(to - from, 0));
-        for (var i = 0; i < shown; i++) {
-          height += pairHeight(p, i);
+        for (var i = from; i < min(to, pairs.length); i++) {
+          height +=
+              measure(all[i], width).$1 +
+              2 +
+              translationHeight(pairs[i].translation) +
+              14;
         }
-        // The in-flight sentence renders with the translating row.
-        if (shown > from && loading && pairs.length < all.length) {
-          height += pairHeight(p, pairs.length);
-          // ...and everything after it renders as one joined plain block.
-          final tail = all.sublist(pairs.length + 1).join(' ');
-          if (tail.isNotEmpty) {
-            height += measure(tail, width).$1 + 14;
+        var next = max(from, pairs.length);
+        if (loading && next == pairs.length && next < to) {
+          final (source, length) = measure(all[next], width);
+          // Room for the whole translation from the start, more once what has
+          // been typed turns out longer than that.
+          var translated =
+              (length * 0.95 * growth / width).ceil() * line * 0.95;
+          final typed = s.streamingFor('p-$p');
+          if (typed != null) {
+            translated = max(translated, translationHeight('$typed▌'));
           }
-        } else if (to >= all.length) {
-          // The re-translate button and the notes close the paragraph.
+          height += source + 2 + translated + 14;
+          next++;
+        }
+        if (next < to) {
+          height += measure(all.sublist(next, to).join(' '), width).$1 + 14;
+        }
+        // The re-translate button and the notes close the paragraph.
+        if (to >= all.length && finished != null) {
           height += max(20, notes(all.length));
         }
         return height;
@@ -435,7 +438,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
         );
         return source + transH + 70 + notes(all.length) + padding;
       }
-      return source * (1 + growth) + 70 + notes(all.length) + padding;
+      final typed = [
+        s.partialFor('p-$p')?.translation,
+        s.streamingFor('p-$p'),
+      ].nonNulls.join(' ');
+      final translated = typed.isEmpty
+          ? source * growth
+          : max(source * growth, translationHeight('$typed▌'));
+      return source + translated + 70 + notes(all.length) + padding;
     });
 
     final counts = {
@@ -525,6 +535,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
       if (mounted) _translateCurrentPage(showCompletionSnackBar: false);
     });
   }
+
+  /// Set when the reader reached a page while another one was still being
+  /// translated; that page is translated once the running one is done.
+  bool _pageWaiting = false;
 
   Timer? _autoAdvanceTimer;
 
@@ -645,7 +659,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final state = context.read<AppState>();
     final target = _pageIndex + (forward ? 1 : -1);
     if (target >= 0 && target < _unitCount()) {
-      if (state.translating) state.cancelTranslation();
+      // A running translation carries on: see [_pageWaiting].
       setState(() => _pageIndex = target);
       _scrollToTop();
       _scheduleAutoTranslate();
@@ -967,6 +981,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
         _pageIndex >= _chapterPages.length) {
       return;
     }
+    if (state.translating) {
+      _pageWaiting = true;
+      return;
+    }
+    _pageWaiting = false;
     final index = state.currentChapterIndex;
     final chapter = parsed.chapters[index];
     final pageIndices = _visibleParagraphs();
@@ -983,9 +1002,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
     try {
       final finished = await state.translatePage(parsed, index, ids, texts);
       if (!mounted || !finished) return;
+      final turned = _pageWaiting;
+      if (turned) {
+        // The reader is on another page by now: translate that one.
+        _pageWaiting = false;
+        _scheduleAutoTranslate();
+      }
       if (!showCompletionSnackBar) {
         // Auto-translated page: hand the reader over to the next page.
-        _maybeAutoAdvanceAfterAutoTranslate();
+        if (!turned) _maybeAutoAdvanceAfterAutoTranslate();
         return;
       }
       final failed = ids.where((id) => state.errorFor(id) != null).length;
@@ -2104,8 +2129,11 @@ class _ParagraphView extends StatelessWidget {
       fontFamily: fontFamily.families.first,
       fontFamilyFallback: fontFamily.families,
     );
+    final streamingText = showSpinner ? state.streamingFor(paragraphId) : null;
+    final hasStreaming = streamingText != null && streamingText.isNotEmpty;
     // The two columns already contain the source.
-    final sideBySide = state.bilingualMode == 'sideBySide' && result != null;
+    final sideBySide =
+        state.bilingualMode == 'sideBySide' && (result != null || hasStreaming);
     final showNotes = state.showNotes;
     final scheme = context.colors;
     final issues = state.issuesFor(paragraphId);
@@ -2131,14 +2159,17 @@ class _ParagraphView extends StatelessWidget {
                 // The spinner is with the sentence being translated.
                 translating:
                     showSpinner && pairs.length >= from && pairs.length < end,
+                // Live SSE deltas: raw text typed out by the model, only a
+                // preview — the validated result replaces it when done.
+                streamingText: streamingText,
                 sourceStyle: sourceStyle,
               )
             else if (!sideBySide)
-              SelectableText(
+              _sourceText(
                 isWhole ? text : sentences.take(end).skip(from).join(' '),
-                style: sourceStyle,
+                sourceStyle,
               ),
-            if (result != null && isEnd) ...[
+            if ((result != null || hasStreaming) && isEnd) ...[
               if (issues.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Row(
@@ -2173,8 +2204,8 @@ class _ParagraphView extends StatelessWidget {
                   ],
                 ),
               ],
-              const SizedBox(height: 10),
-              if (state.bilingualMode == 'interleaved')
+              if (state.bilingualMode == 'interleaved' && result != null) ...[
+                const SizedBox(height: 10),
                 _InterleavedTranslation(
                   result: result,
                   showText: !lineByLine,
@@ -2184,27 +2215,36 @@ class _ParagraphView extends StatelessWidget {
                   onRetranslate: finished == null
                       ? null
                       : () => onRetranslate(paragraphId),
-                )
-              else if (state.bilingualMode == 'sideBySide')
+                ),
+              ] else if (state.bilingualMode == 'sideBySide') ...[
+                const SizedBox(height: 10),
                 _SideBySideTranslation(
                   sourceText: text,
                   result: result,
+                  streamingText: streamingText,
                   fontSize: fontSize,
                   lineHeight: lineHeight,
                   fontFamily: fontFamily,
                   showNotes: showNotes,
-                  onRetranslate: () => onRetranslate(paragraphId),
-                )
-              else
+                  onRetranslate: result == null
+                      ? null
+                      : () => onRetranslate(paragraphId),
+                ),
+              ] else if (state.bilingualMode != 'interleaved') ...[
+                const SizedBox(height: 10),
                 _BoxedTranslation(
                   result: result,
+                  streamingText: streamingText,
                   fontSize: fontSize,
                   lineHeight: lineHeight,
                   showNotes: showNotes,
-                  onRetranslate: () => onRetranslate(paragraphId),
+                  onRetranslate: result == null
+                      ? null
+                      : () => onRetranslate(paragraphId),
                 ),
+              ],
             ],
-            if (showSpinner && !lineByLine && isEnd)
+            if (showSpinner && !lineByLine && !hasStreaming && isEnd)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: _TranslatingRow(),
@@ -2371,17 +2411,29 @@ class _TranslatingRow extends StatelessWidget {
 /// A paragraph sentence by sentence, each with its translation right below.
 /// Sentences not translated yet follow as plain text; the translation of the
 /// first of them is what the spinner stands for.
+/// A piece of the original text, with word meanings on mouse hover.
+Widget _sourceText(String text, TextStyle style) => HoverWords(
+  text: text,
+  child: SelectableText(text, style: style),
+);
+
 class _LineByLine extends StatelessWidget {
   final List<SentencePair> pairs;
   final List<String> remaining;
   final bool translating;
   final TextStyle sourceStyle;
 
+  /// Raw, still-streaming translation for the sentence being translated
+  /// (glossary-masked, unvalidated). Shown as a typing preview with a
+  /// caret while deltas arrive; null falls back to the spinner row.
+  final String? streamingText;
+
   const _LineByLine({
     required this.pairs,
     required this.remaining,
     required this.translating,
     required this.sourceStyle,
+    this.streamingText,
   });
 
   @override
@@ -2392,15 +2444,22 @@ class _LineByLine extends StatelessWidget {
     );
     final next = translating && remaining.isNotEmpty ? remaining.first : null;
     final rest = next == null ? remaining : remaining.sublist(1);
+    final streaming = translating ? streamingText : null;
     final blocks = <List<Widget>>[
       for (final pair in pairs)
         [
-          SelectableText(pair.source, style: sourceStyle),
+          _sourceText(pair.source, sourceStyle),
           SelectableText(pair.translation, style: translationStyle),
         ],
       if (next != null)
-        [SelectableText(next, style: sourceStyle), const _TranslatingRow()],
-      if (rest.isNotEmpty) [SelectableText(rest.join(' '), style: sourceStyle)],
+        [
+          _sourceText(next, sourceStyle),
+          if (streaming != null && streaming.isNotEmpty)
+            Text('$streaming▌', style: translationStyle)
+          else
+            const _TranslatingRow(),
+        ],
+      if (rest.isNotEmpty) [_sourceText(rest.join(' '), sourceStyle)],
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2491,16 +2550,18 @@ class _InterleavedTranslation extends StatelessWidget {
 /// column stays coherent without a page-level split layout.
 class _SideBySideTranslation extends StatelessWidget {
   final String sourceText;
-  final TranslationResult result;
+  final TranslationResult? result;
+  final String? streamingText;
   final double fontSize;
   final double lineHeight;
   final FontFamily fontFamily;
   final bool showNotes;
-  final Future<void> Function() onRetranslate;
+  final Future<void> Function()? onRetranslate;
 
   const _SideBySideTranslation({
     required this.sourceText,
     required this.result,
+    this.streamingText,
     required this.fontSize,
     required this.lineHeight,
     required this.fontFamily,
@@ -2512,8 +2573,15 @@ class _SideBySideTranslation extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.colors;
     final langName = context.read<AppState>().llmConfig.targetLanguageName;
-    final note = result.note;
+    final note = result?.note;
     final hasNote = showNotes && note != null && note.trim().isNotEmpty;
+    final hasStreaming = streamingText != null && streamingText!.isNotEmpty;
+    final finishedText = result?.translation ?? '';
+    final translationStyle = TextStyle(
+      fontSize: fontSize * 0.95,
+      height: lineHeight,
+      color: scheme.onSurfaceVariant,
+    );
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
@@ -2527,7 +2595,7 @@ class _SideBySideTranslation extends StatelessWidget {
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.all(10),
-                child: SelectableText(
+                child: HoverWords(text: sourceText, child: SelectableText(
                   sourceText,
                   style: TextStyle(
                     fontSize: fontSize,
@@ -2535,7 +2603,7 @@ class _SideBySideTranslation extends StatelessWidget {
                     fontFamily: fontFamily.families.first,
                     fontFamilyFallback: fontFamily.families,
                   ),
-                ),
+                )),
               ),
             ),
             VerticalDivider(
@@ -2567,18 +2635,20 @@ class _SideBySideTranslation extends StatelessWidget {
                             ),
                           ),
                         ),
-                        _retranslateButton(scheme, onRetranslate),
+                        if (onRetranslate case final retranslate?)
+                          _retranslateButton(scheme, retranslate),
                       ],
                     ),
                     const SizedBox(height: 4),
-                    SelectableText(
-                      result.translation,
-                      style: TextStyle(
-                        fontSize: fontSize * 0.95,
-                        height: lineHeight,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
+                    if (hasStreaming)
+                      Text(
+                        finishedText.isEmpty
+                            ? '$streamingText▌'
+                            : '$finishedText $streamingText▌',
+                        style: translationStyle,
+                      )
+                    else
+                      SelectableText(finishedText, style: translationStyle),
                     if (hasNote) ...[
                       const SizedBox(height: 6),
                       Text(
@@ -2604,14 +2674,16 @@ class _SideBySideTranslation extends StatelessWidget {
 
 /// The default bordered translation card (bilingual mode off).
 class _BoxedTranslation extends StatelessWidget {
-  final TranslationResult result;
+  final TranslationResult? result;
+  final String? streamingText;
   final double fontSize;
   final double lineHeight;
   final bool showNotes;
-  final Future<void> Function() onRetranslate;
+  final Future<void> Function()? onRetranslate;
 
   const _BoxedTranslation({
     required this.result,
+    this.streamingText,
     required this.fontSize,
     required this.lineHeight,
     required this.showNotes,
@@ -2622,8 +2694,14 @@ class _BoxedTranslation extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.colors;
     final langName = context.read<AppState>().llmConfig.targetLanguageName;
-    final note = result.note;
+    final note = result?.note;
     final hasNote = showNotes && note != null && note.trim().isNotEmpty;
+    final hasStreaming = streamingText != null && streamingText!.isNotEmpty;
+    final finishedText = result?.translation ?? '';
+    final translationStyle = TextStyle(
+      fontSize: fontSize * 0.95,
+      height: lineHeight,
+    );
     return Container(
       margin: EdgeInsets.zero,
       padding: const EdgeInsets.all(12),
@@ -2649,14 +2727,20 @@ class _BoxedTranslation extends StatelessWidget {
                   ),
                 ),
               ),
-              _retranslateButton(scheme, onRetranslate),
+              if (onRetranslate case final retranslate?)
+                _retranslateButton(scheme, retranslate),
             ],
           ),
           const SizedBox(height: 6),
-          SelectableText(
-            result.translation,
-            style: TextStyle(fontSize: fontSize * 0.95, height: lineHeight),
-          ),
+          if (hasStreaming)
+            Text(
+              finishedText.isEmpty
+                  ? '$streamingText▌'
+                  : '$finishedText $streamingText▌',
+              style: translationStyle,
+            )
+          else
+            SelectableText(finishedText, style: translationStyle),
           if (hasNote) ...[
             const SizedBox(height: 8),
             Container(

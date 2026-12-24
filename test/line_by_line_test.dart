@@ -42,21 +42,17 @@ void main() {
         }),
       ),
     );
+    // The client now POSTs stream: true and serves the streamed SSE deltas
+    // verbatim as the single-sentence translation, so the mock answers with
+    // an SSE delta carrying the plain text (no batch-JSON wrapper).
     Future<void> answer(String text) async {
       replies.last.complete(
         http.Response(
-          jsonEncode({
-            'choices': [
-              {
-                'message': {
-                  'content': jsonEncode([
-                    {'id': 'p-0', 'translation': text},
-                  ]),
-                },
-              },
-            ],
-          }),
+          'data: '
+          '${jsonEncode({'choices': [{'delta': {'content': text}}]})}\n\n'
+          'data: [DONE]\n',
           200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
         ),
       );
       await tester.pump();

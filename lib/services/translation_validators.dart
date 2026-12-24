@@ -270,26 +270,192 @@ bool tokensMatch(String source, String output) {
 /// is compared. Glossary masks (`{g0}`…) and addresses (ISBN/DOI/URL) are
 /// stripped first: they carry digits of their own that are not part of the
 /// prose.
+///
+/// Both sides pass through [_normalizeNumbers] first so that formatting
+/// differences (digit grouping, fullwidth digits, spelled-out number words)
+/// do not trigger a false mismatch on otherwise correct translations.
 bool numbersMatch(String source, String output) {
+  // Masks and addresses carry digits of their own.
+  String strip(String s) =>
+      s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' ');
   Map<String, int> counts(String s) {
     final m = <String, int>{};
-    for (final t in RegExp(
-      r'\d+',
-    ).allMatches(s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' '))) {
+    for (final t in RegExp(r'\d+').allMatches(s)) {
       m[t.group(0)!] = (m[t.group(0)!] ?? 0) + 1;
     }
     return m;
   }
 
-  final a = counts(source), b = counts(output);
-  // A source paragraph without numbers has nothing to verify against;
-  // digits the model adds (footnote refs etc.) are not a mismatch.
-  if (a.isEmpty) return true;
-  if (a.length != b.length) return false;
-  for (final e in a.entries) {
-    if (b[e.key] != e.value) return false;
+  bool covers(Map<String, int> all, Map<String, int> part) =>
+      part.entries.every((e) => (all[e.key] ?? 0) >= e.value);
+
+  final src = strip(source), out = strip(output);
+  final written = counts(_normalizeDigits(src));
+  // A source paragraph without digits has nothing to verify against: "one of
+  // them" need not become a digit, and added footnote refs are not a mismatch.
+  if (written.isEmpty) return true;
+  // Every digit of the source is kept (as digits or words), and every digit of
+  // the output comes from the source.
+  return covers(counts(_normalizeNumbers(out)), written) &&
+      covers(counts(_normalizeNumbers(src)), counts(_normalizeDigits(out)));
+}
+
+/// Digit groups: `1,000`, `12,345,678` — separators carry no numeric value.
+final _digitGroupRe = RegExp(r'\d{1,3}(?:,\d{3})+');
+
+const _wordDigits = <String, String>{
+  'zero': '0',
+  'one': '1',
+  'two': '2',
+  'three': '3',
+  'four': '4',
+  'five': '5',
+  'six': '6',
+  'seven': '7',
+  'eight': '8',
+  'nine': '9',
+  'ten': '10',
+  'eleven': '11',
+  'twelve': '12',
+  'thirteen': '13',
+  'fourteen': '14',
+  'fifteen': '15',
+  'sixteen': '16',
+  'seventeen': '17',
+  'eighteen': '18',
+  'nineteen': '19',
+};
+
+const _wordTens = <String, String>{
+  'twenty': '20',
+  'thirty': '30',
+  'forty': '40',
+  'fifty': '50',
+  'sixty': '60',
+  'seventy': '70',
+  'eighty': '80',
+  'ninety': '90',
+};
+
+const _wordMagnitudes = <String, int>{
+  'hundred': 2,
+  'thousand': 3,
+  'million': 6,
+  'billion': 9,
+  'trillion': 12,
+};
+
+/// Removes thousands separators and maps fullwidth digits to ASCII.
+String _normalizeDigits(String input) => String.fromCharCodes(
+  input
+      .replaceAllMapped(_digitGroupRe, (m) => m.group(0)!.replaceAll(',', ''))
+      .runes
+      .map((c) => c >= 0xFF10 && c <= 0xFF19 ? c - 0xFF10 + 0x30 : c),
+);
+
+/// Rewrites number *formatting* into plain ASCII digit runs, leaving the
+/// numeric value untouched:
+/// - removes thousands separators: `1,000` → `1000`
+/// - maps fullwidth digits to ASCII: `１２` → `12`
+/// - folds spelled-out English numbers, including compound forms:
+///   `twenty-one` → `21`, `one thousand two hundred thirty-four` →
+///   `1234`.
+///
+/// Hyphens only join *pure* number words, so prose like `forty-two-year-old`
+/// folds correctly while `two-year plan` stays folded to `2-year plan`
+/// (same value, so grouping comparisons are unaffected).
+String _normalizeNumbers(String input) {
+  var s = _normalizeDigits(input);
+
+  s = s.replaceAllMapped(
+    RegExp(r'(\d+)\s+(hundred|thousand|million|billion|trillion)'),
+    (m) => _applyMagnitude(m.group(1)!, m.group(2)!),
+  );
+  // Fold maximal runs of consecutive number words (hyphen- or
+  // space-joined), e.g. `twenty-one` or `one thousand two hundred
+  // thirty-four`. Non-number words interrupt the run, so prose like
+  // `one thousand dollars` folds just `one thousand`.
+  final words = RegExp(r'[A-Za-z]+').allMatches(s).toList();
+  final isWord = List<bool>.filled(words.length, false);
+  for (var w = 0; w < words.length; w++) {
+    isWord[w] = _isNumberWord(words[w].group(0)!);
   }
-  return true;
+  final folded = StringBuffer();
+  var cursor = 0; // index into s
+  for (var w = 0; w < words.length;) {
+    if (isWord[w]) {
+      var end = w + 1;
+      while (end < words.length && isWord[end]) {
+        end++;
+      }
+      folded.write(s.substring(cursor, words[w].start));
+      folded.write(
+        _evalWordNumber(s.substring(words[w].start, words[end - 1].end)) ??
+            s.substring(words[w].start, words[end - 1].end),
+      );
+      cursor = words[end - 1].end;
+      w = end;
+    } else {
+      w++;
+    }
+  }
+  folded.write(s.substring(cursor));
+  return folded.toString();
+}
+
+bool _isNumberWord(String token) {
+  final t = token.toLowerCase();
+  return _wordDigits.containsKey(t) ||
+      _wordTens.containsKey(t) ||
+      _wordMagnitudes.containsKey(t);
+}
+
+/// Parses a hyphen/space-joined run of English number words into a digit
+/// string, or null if the run is not purely numeric prose. Standard
+/// English accumulation: magnitudes multiply the current group, ones and
+/// tens sum within it, e.g. `one thousand two hundred thirty-four` → 1234.
+String? _evalWordNumber(String run) {
+  final tokens = run.toLowerCase().split(RegExp('[-\\s]+'));
+  var total = 0, group = 0;
+  var seen = false;
+  for (final token in tokens) {
+    final digit = _wordDigits[token];
+    final tens = _wordTens[token];
+    final mag = _wordMagnitudes[token];
+    if (digit == null && tens == null && mag == null) return null;
+    seen = true;
+    if (digit != null) {
+      group += int.parse(digit);
+    } else if (tens != null) {
+      group += int.parse(tens);
+    } else {
+      final exp = mag ?? 0;
+      final base = group == 0 ? 1 : group; // "hundred" alone = 100
+      if (exp > 0) {
+        total += base * _pow10(exp);
+        group = 0;
+      } else {
+        group += base;
+      }
+    }
+  }
+  if (!seen) return null;
+  return '${total + group}';
+}
+
+int _pow10(int exp) {
+  var v = 1;
+  for (var i = 0; i < exp; i++) {
+    v *= 10;
+  }
+  return v;
+}
+
+String _applyMagnitude(String digits, String magnitude) {
+  final n = int.tryParse(digits);
+  final exp = _wordMagnitudes[magnitude];
+  if (n == null || exp == null) return '$digits $magnitude';
+  return '${n * _pow10(exp)}';
 }
 
 final _blockTag = RegExp(r'</?(p|div|br|h[1-6]|li)\b', caseSensitive: false);
