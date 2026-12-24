@@ -1250,6 +1250,78 @@ class AppState extends ChangeNotifier {
     await translateParagraph(paragraphId, text);
   }
 
+  /// Re-translates a paragraph with a quality hint built from the issues it
+  /// is currently flagged with, and keeps the new result only when it is
+  /// clean or strictly better than the stored translation (fewer issues,
+  /// or the same count without repeating any issue). A worse or equally
+  /// broken second attempt never replaces what is on screen. Returns true
+  /// when the new translation was adopted; false when it was kept the old
+  /// one, or when nothing could run (loading, no stored issues, empty text).
+  Future<bool> retryTranslationQuality(String paragraphId, String text) async {
+    if (_loadingParagraphs.contains(paragraphId)) return false;
+    final old = _chapterTranslations[paragraphId];
+    if (old == null || text.trim().isEmpty) return false;
+    final oldIssues = List<Issue>.of(issuesFor(paragraphId));
+    if (oldIssues.isEmpty) return false;
+    final chapterMap = _chapterTranslations;
+    final book = _parsedBook;
+    final chapter = book != null && _currentChapterIndex < book.chapters.length
+        ? book.chapters[_currentChapterIndex]
+        : null;
+    _loadingParagraphs.add(paragraphId);
+    notifyListeners();
+    try {
+      final sources = splitSentences(text);
+      if (sources.isEmpty) return false;
+      final hint = 'The previous translation of this paragraph was flagged '
+          '(${oldIssues.map((i) => i.label).join(', ')}). '
+          'Produce a complete, correct translation in the target language — '
+          'do not copy or repeat the source text.';
+      final partial = _PartialTranslation(sources, _glossary);
+      for (final at in List.generate(sources.length, (i) => i)) {
+        final result = await _translateSentence(
+          paragraphId,
+          partial.masked[at].text,
+          _buildMemoryContext(
+            chapter?.paragraphs ?? const [],
+            _parseParagraphIndex(paragraphId) ?? 0,
+            before: _sentencesBefore(partial),
+            retryHint: hint,
+          ),
+          stopped: _never,
+        );
+        if (result == null || !identical(chapterMap, _chapterTranslations)) {
+          return false;
+        }
+        partial.replies.add(result);
+      }
+      if (!identical(chapterMap, _chapterTranslations)) return false;
+      final newIssues = _applyValidation(paragraphId, partial);
+      final adopted = newIssues.length < oldIssues.length ||
+          !newIssues.any(oldIssues.contains);
+      if (adopted) {
+        _autoRetries.remove(paragraphId);
+        await _cacheChapter();
+      } else {
+        // The worse attempt must not linger: restore what was stored.
+        _chapterTranslations[paragraphId] = old;
+        if (_flaggedParagraphs.contains(paragraphId)) {
+          _paragraphIssues[paragraphId] = oldIssues;
+        } else {
+          _flaggedParagraphs.remove(paragraphId);
+          _paragraphIssues.remove(paragraphId);
+        }
+      }
+      return adopted;
+    } finally {
+      _partials.remove(paragraphId);
+      if (identical(chapterMap, _chapterTranslations)) {
+        _loadingParagraphs.remove(paragraphId);
+        notifyListeners();
+      }
+    }
+  }
+
   /// Ask the model to draft per-book reading notes from excerpts of the
   /// current book, then save them. Returns the saved draft, or null when
   /// nothing was drafted (no book open / already drafting).

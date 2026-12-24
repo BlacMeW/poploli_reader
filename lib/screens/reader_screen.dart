@@ -1152,6 +1152,50 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  /// Quality-gated retry over the chapter's flagged paragraphs: each one is
+  /// translated again with a hint describing its issues, and the new result
+  /// only replaces the stored one when it is clean or strictly better.
+  /// Reports how many were fixed and how many kept their translation.
+  Future<void> _retryFlaggedQuality() async {
+    final state = context.read<AppState>();
+    final parsed = state.parsedBook;
+    if (parsed == null) return;
+    if (!state.aiConfigured) {
+      _promptConfigureAi();
+      return;
+    }
+    final flagged = state.flaggedParagraphs.toList()..sort();
+    if (flagged.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No flagged paragraphs in this chapter')),
+      );
+      return;
+    }
+    final chapter = parsed.chapters[state.currentChapterIndex];
+    final failed = <String>[];
+    var adopted = 0;
+    for (final id in flagged) {
+      final index = int.tryParse(id.substring(2));
+      if (index == null || index >= chapter.paragraphs.length) continue;
+      try {
+        if (await state.retryTranslationQuality(id, chapter.paragraphs[index])) {
+          adopted++;
+        }
+      } catch (e) {
+        failed.add(e is LlmException ? e.message : 'Error: $e');
+      }
+    }
+    if (!mounted) return;
+    setState(_rebuildChapterPages);
+    final kept = flagged.length - adopted - failed.length;
+    final message = failed.isNotEmpty
+        ? 'Retry: $adopted fixed, $kept kept — ${failed.first}'
+        : adopted == kept
+            ? 'Retry: all $adopted retranslations improved'
+            : 'Retry: $adopted fixed, $kept kept their translation';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   void _showReaderControls() => _showReaderSheet(
     isScrollControlled: true,
     builder: (sheetContext) => _ReaderControlsSheet(
@@ -1162,6 +1206,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
       onRetranslateChapter: () {
         Navigator.pop(sheetContext);
         _retranslateChapter();
+      },
+      onRetryFlaggedQuality: () {
+        Navigator.pop(sheetContext);
+        _retryFlaggedQuality();
       },
     ),
   );
@@ -2253,10 +2301,12 @@ class _BoxedTranslation extends StatelessWidget {
 class _ReaderControlsSheet extends StatelessWidget {
   final VoidCallback onClearTranslations;
   final VoidCallback onRetranslateChapter;
+  final VoidCallback onRetryFlaggedQuality;
 
   const _ReaderControlsSheet({
     required this.onClearTranslations,
     required this.onRetranslateChapter,
+    required this.onRetryFlaggedQuality,
   });
 
   @override
@@ -2523,6 +2573,17 @@ class _ReaderControlsSheet extends StatelessWidget {
                   ),
                   trailing: const Icon(Icons.refresh_rounded),
                   onTap: onRetranslateChapter,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Retry flagged translations'),
+                  subtitle: const Text(
+                    'Translate flagged paragraphs again and keep only the '
+                    'better result',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  trailing: const Icon(Icons.auto_fix_high_rounded),
+                  onTap: onRetryFlaggedQuality,
                 ),
               ],
             ),
