@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -154,7 +156,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
         if (!s.flaggedOnly || s.flaggedParagraphs.contains('p-$i')) i,
     ];
     final paragraphs = parsed.chapters[index].paragraphs;
-    final doubleMode = s.pageView == 'double';
+    // Scroll mode lays the whole chapter out as one continuous page.
+    final scrollMode = s.scrollMode == 'scroll';
+    final doubleMode = s.pageView == 'double' && !scrollMode;
     // Translations arrive while the page is being read. Leaving room for them
     // from the start keeps paragraphs from moving to another page meanwhile.
     final withTranslation =
@@ -164,9 +168,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
     // Measuring a chapter is too slow for every rebuild.
     final chapterKey = '${identityHashCode(parsed)}:$index';
     _flaggedOnlyLaidOut = s.flaggedOnly;
+    _ensureImageRatios(parsed.chapters[index]);
     final layoutKey = [
       chapterKey,
       doubleMode,
+      scrollMode,
       s.fontSize,
       s.lineHeight,
       s.fontFamily,
@@ -176,6 +182,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
       withTranslation,
       if (withTranslation) s.chapterTranslations.length,
       _pageMetrics,
+      _imageAspect.length,
       if (s.flaggedOnly) indices,
     ].join('|');
     if (layoutKey != _layoutKey) {
@@ -188,6 +195,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
         paragraphs,
         withTranslation,
         doubleMode: doubleMode,
+        imageRatios: {
+          for (final e in parsed.chapters[index].imageEntries.entries)
+            e.key: _imageAspect[e.value] ?? 0.75,
+        },
       );
       _layoutKey = layoutKey;
       _layoutChapter = chapterKey;
@@ -224,6 +235,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
   /// The size of one page column, and the text style and scale
   /// its text is measured with. Set before pagination.
   ({Size size, TextStyle style, TextScaler scaler})? _pageMetrics;
+
+  // Inline image handling: chapter images (zip entry name -> intrinsic aspect
+  // ratio height/width). Sizes are decoded lazily so pagination can reserve
+  // the right page space once known; ratios persist across chapters.
+  final Map<String, double> _imageAspect = {};
+  final Set<String> _imageRatiosRequested = {};
   Size? _viewportSize;
 
   static const _singleMaxWidth = 720.0;
@@ -267,6 +284,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     List<String> paragraphs,
     bool withTranslation, {
     required bool doubleMode,
+    Map<int, double> imageRatios = const {},
   }) {
     final metrics = _pageMetrics;
     // Not built yet: any layout will do, the first build makes the real one.
@@ -277,6 +295,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
 
     final s = context.read<AppState>();
+    // Scroll mode: pretend the page is arbitrarily tall so every slice
+    // lands on a single page (the caller forces single-column layout).
+    final scrollMode = s.scrollMode == 'scroll';
+    final pageHeight = scrollMode ? 1e9 : metrics.size.height;
     final width = metrics.size.width;
     final family = FontFamily.fromName(s.fontFamily);
     final style = metrics.style.copyWith(
@@ -338,6 +360,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
       int from,
       int to,
     ) => heights.putIfAbsent((p, from, to), () {
+      if (imageRatios.containsKey(p)) return width * imageRatios[p]! + padding;
       final text = paragraphs[p];
       final all = sentences[p]!;
       final whole = !lineByLine || (from == 0 && to >= all.length);
@@ -346,12 +369,40 @@ class _ReaderScreenState extends State<ReaderScreen> {
         return measure(part, width).$1 + padding;
       }
       if (lineByLine) {
+        // Match what _LineByLine actually renders: the finished/partial
+        // sentence pairs, one "Translating…" row for the sentence in flight,
+        // and ONE plain block joining the remaining sentences — instead of
+        // a speculative pair height per sentence, which used to push the
+        // tail onto the next page while the paragraph was still loading.
+        final loading = s.loadingParagraphs.contains('p-$p');
+        final finished = s.chapterTranslations['p-$p'];
+        final pairs =
+            finished?.sentences ??
+            (loading
+                ? (s.partialFor('p-$p')?.sentences ?? const <SentencePair>[])
+                : null);
+        if (pairs == null) {
+          final part = all.sublist(from, to).join(' ');
+          return measure(part, width).$1 + padding;
+        }
         var height = padding;
-        for (var i = from; i < to && i < all.length; i++) {
+        final shown = min(pairs.length, max(to - from, 0));
+        for (var i = 0; i < shown; i++) {
           height += pairHeight(p, i);
         }
-        // The re-translate button and the notes close the paragraph.
-        return to >= all.length ? height + max(20, notes(all.length)) : height;
+        // The in-flight sentence renders with the translating row.
+        if (shown > from && loading && pairs.length < all.length) {
+          height += pairHeight(p, pairs.length);
+          // ...and everything after it renders as one joined plain block.
+          final tail = all.sublist(pairs.length + 1).join(' ');
+          if (tail.isNotEmpty) {
+            height += measure(tail, width).$1 + 14;
+          }
+        } else if (to >= all.length) {
+          // The re-translate button and the notes close the paragraph.
+          height += max(20, notes(all.length));
+        }
+        return height;
       }
       final finished = s.chapterTranslations['p-$p'];
       if (s.bilingualMode == 'sideBySide') {
@@ -391,16 +442,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       for (final i in indices) i: lineByLine ? max(1, sentences[i]!.length) : 1,
     };
     return doubleMode
-        ? paginateSpreads(
-            counts,
-            heightOf: heightOf,
-            pageHeight: metrics.size.height,
-          )
-        : paginatePages(
-            counts,
-            heightOf: heightOf,
-            pageHeight: metrics.size.height,
-          );
+        ? paginateSpreads(counts, heightOf: heightOf, pageHeight: pageHeight)
+        : paginatePages(counts, heightOf: heightOf, pageHeight: pageHeight);
   }
 
   /// Number of navigable units in the current chapter: one per page in
@@ -409,7 +452,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
   int _unitCount() {
     final pages = _chapterPages.length;
     if (pages == 0) return 0;
-    if (context.read<AppState>().pageView == 'double') {
+    final s = context.read<AppState>();
+    if (s.scrollMode != 'scroll' && s.pageView == 'double') {
       return (pages + 1) ~/ 2;
     }
     return pages;
@@ -492,6 +536,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _autoAdvanceTimer?.cancel();
     final state = context.read<AppState>();
     if (!state.autoTranslate || !state.aiConfigured || !mounted) return;
+    // Scroll mode reads a continuous column; auto page-turn has no meaning.
+    if (state.scrollMode == 'scroll') return;
     final chapter = state.currentChapterIndex;
     final page = _pageIndex;
     _autoAdvanceTimer = Timer(const Duration(seconds: 2), () {
@@ -671,6 +717,41 @@ class _ReaderScreenState extends State<ReaderScreen> {
     for (final slice in _visibleSlices()) slice.paragraph,
   };
 
+  void _ensureImageRatios(BookChapter chapter) {
+    var queued = false;
+    final bytes0 = context.read<AppState>().parsedBook;
+    for (final entry in chapter.imageEntries.values) {
+      if (_imageAspect.containsKey(entry) ||
+          _imageRatiosRequested.contains(entry)) {
+        continue;
+      }
+      _imageRatiosRequested.add(entry);
+      final bytes = bytes0?.imageBytes[entry];
+      if (bytes == null) continue;
+      queued = true;
+      _decodeImageRatio(entry, bytes);
+    }
+    if (queued && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _decodeImageRatio(String entry, List<int> bytes) async {
+    try {
+      final codec = await ui.instantiateImageCodec(Uint8List.fromList(bytes));
+      final frame = await codec.getNextFrame();
+      final ratio = frame.image.height / frame.image.width;
+      frame.image.dispose();
+      if (!mounted) return;
+      setState(() {
+        _imageAspect[entry] = ratio;
+        _rebuildChapterPages();
+      });
+    } catch (_) {
+      // Keep the default 0.75 ratio on decode failure.
+    }
+  }
+
   /// Asks what to clear, then forgets those translations.
   Future<void> _clearTranslations() async {
     final state = context.read<AppState>();
@@ -738,10 +819,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (scope == null || !mounted) return;
     switch (scope) {
       case 'page':
-        await state.clearTranslations(_visibleParagraphs().map((i) => 'p-$i'));
+        await state.clearTranslations(
+          _visibleParagraphs()
+              .where((i) => !chapter.imageEntries.containsKey(i))
+              .map((i) => 'p-$i'),
+        );
       case 'chapter':
         await state.clearTranslations([
-          for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i',
+          for (var i = 0; i < chapter.paragraphs.length; i++)
+            if (!chapter.imageEntries.containsKey(i)) 'p-$i',
         ]);
       case 'book':
         await state.clearBookTranslations();
@@ -816,10 +902,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
         for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i',
       ]);
       if (!mounted) return;
-      final ids = [for (var i = 0; i < chapter.paragraphs.length; i++) 'p-$i'];
+      final ids = [
+        for (var i = 0; i < chapter.paragraphs.length; i++)
+          if (!chapter.imageEntries.containsKey(i)) 'p-$i',
+      ];
       final texts = {
         for (var i = 0; i < chapter.paragraphs.length; i++)
-          'p-$i': chapter.paragraphs[i],
+          if (!chapter.imageEntries.containsKey(i))
+            'p-$i': chapter.paragraphs[i],
       };
       final finished = await state.translatePage(
         parsed,
@@ -880,10 +970,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final index = state.currentChapterIndex;
     final chapter = parsed.chapters[index];
     final pageIndices = _visibleParagraphs();
-    final ids = [for (final i in pageIndices) 'p-$i'];
+    final ids = [
+      for (final i in pageIndices)
+        if (!chapter.imageEntries.containsKey(i)) 'p-$i',
+    ];
     final texts = {
       for (final i in pageIndices)
-        if (i < chapter.paragraphs.length) 'p-$i': chapter.paragraphs[i],
+        if (i < chapter.paragraphs.length &&
+            !chapter.imageEntries.containsKey(i))
+          'p-$i': chapter.paragraphs[i],
     };
     try {
       final finished = await state.translatePage(parsed, index, ids, texts);
@@ -1489,7 +1584,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         // validation flags reshuffles pages and must NOT yank the reader
         // back to the top.
         final chunkKey =
-            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}';
+            '${state.fontSize}:${state.lineHeight}:${state.margins}:${state.pageView}:${state.scrollMode}';
         if (chunkKey != _lastChunkKey) {
           final isFirst = _lastChunkKey.isEmpty;
           _lastChunkKey = chunkKey;
@@ -1509,10 +1604,18 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   : KeyEventResult.ignored,
               child: Scaffold(
                 appBar: AppBar(
+                  // Compact toolbar: keeps the actions row (Translate,
+                  // settings…) visible while leaving room for the translating
+                  // banner without a RenderFlex overflow on short screens.
+                  toolbarHeight: 40,
                   bottom: PreferredSize(
                     // Overall book progress: completed chapters + this
                     // chapter's page position. Hidden at rest (chapter 0,
-                    // top of book) to avoid a stray line.
+                    // top of book) to avoid a stray line. Kept at a constant
+                    // 2px height: a size-changing `bottom` previously caused
+                    // a RenderFlex overflow inside the AppBar's internal
+                    // Column, so the translating banner now lives in the
+                    // body instead (see _ReaderBodyStack).
                     preferredSize: const Size.fromHeight(2),
                     child: Builder(
                       builder: (context) {
@@ -1525,7 +1628,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                   parsed.chapters.length
                             : (index + _scrollFraction) /
                                   parsed.chapters.length;
-                        if (progress <= 0.001) return const SizedBox(height: 2);
+                        if (progress <= 0.001) {
+                          return const SizedBox(height: 2);
+                        }
                         return LinearProgressIndicator(
                           value: progress.clamp(0.0, 1.0),
                           minHeight: 2,
@@ -1539,62 +1644,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   ),
                   title: Text(chapter.title, overflow: TextOverflow.ellipsis),
                   actions: [
-                    if (state.translating)
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(
-                                    Icons.translate_rounded,
-                                    size: 14,
-                                    color: context.colors.primary,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: Text(
-                                      state.translationProgress ??
-                                          'Translating...',
-                                      style: context.texts.bodySmall,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  GestureDetector(
-                                    onTap: state.cancelTranslation,
-                                    child: Text(
-                                      'Cancel',
-                                      style: context.texts.bodySmall?.copyWith(
-                                        color: context.colors.error,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              LinearProgressIndicator(
-                                minHeight: 3,
-                                value: state.translationTotalParagraphs > 0
-                                    ? state.translationDoneParagraphs /
-                                          state.translationTotalParagraphs
-                                    : null,
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    else
-                      IconButton(
-                        tooltip: 'Translate this page',
-                        icon: const Icon(Icons.translate_rounded),
-                        onPressed: _translateCurrentPage,
-                      ),
+                    IconButton(
+                      tooltip: state.translating
+                          ? 'Translation in progress'
+                          : 'Translate this page',
+                      icon: const Icon(Icons.translate_rounded),
+                      onPressed: state.translating
+                          ? null
+                          : _translateCurrentPage,
+                    ),
                     IconButton(
                       tooltip: 'Reader settings',
                       icon: const Icon(Icons.text_fields_rounded),
@@ -1659,182 +1717,245 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     ),
                   ),
                 ),
-                body: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final measured = constraints.biggest;
-                    var currentUnitCount = unitCount;
-                    var currentPage = page;
-                    if (measured.isFinite && measured != _viewportSize) {
-                      _viewportSize = measured;
-                      _updatePageMetrics(
-                        context,
-                        state.margins,
-                        doubleMode: doubleMode,
-                        viewportSize: measured,
-                      );
-                      _rebuildChapterPages();
-                      currentUnitCount = _unitCount();
-                      currentPage = currentUnitCount == 0
-                          ? 0
-                          : _pageIndex.clamp(0, currentUnitCount - 1);
-                      if (currentUnitCount != unitCount ||
-                          currentPage != page) {
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          if (mounted) setState(() {});
-                        });
-                      }
-                    }
-                    return PageSwipeDetector(
-                      onSwipe: (forward) => _turnPage(forward: forward),
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: doubleMode
-                                ? _spreadMaxWidth
-                                : _singleMaxWidth,
-                          ),
-                          child: Builder(
-                            builder: (context) {
-                              final emptyState = _chapterPages.isEmpty
-                                  ? _EmptyChapter(
-                                      flaggedOnly: state.flaggedOnly,
-                                    )
-                                  : null;
-                              final isLastUnit =
-                                  currentPage == currentUnitCount - 1;
-
-                              Widget paragraphAt(PageSlice slice) =>
-                                  _ParagraphView(
-                                    paragraphId: 'p-${slice.paragraph}',
-                                    text: chapter.paragraphs[slice.paragraph],
-                                    from: slice.from,
-                                    to: slice.to,
-                                    fontSize: state.fontSize,
-                                    lineHeight: state.lineHeight,
-                                    fontFamily: fontFamily,
-                                    onTranslate: _translateParagraph,
-                                    onAskAi: _askAi,
-                                    onRetranslate: (id) =>
-                                        state.retranslateParagraph(
-                                          id,
-                                          chapter.paragraphs[slice.paragraph],
-                                        ),
-                                  );
-
-                              Widget endNav() => _ChapterEndNav(
-                                hasNext: index < parsed.chapters.length - 1,
-                                hasPrev: index > 0,
-                                onNext: () => _goToChapter(index + 1),
-                                onPrev: () => _goToChapter(index - 1),
-                              );
-
-                              final padding = EdgeInsets.fromLTRB(
-                                state.margins,
-                                _pageTop,
-                                state.margins,
-                                _pageBottom,
-                              );
-
-                              Widget pageColumn(
-                                List<PageSlice> list, {
-                                Widget? end,
-                              }) => Expanded(
-                                child: ClipRect(
-                                  child: SingleChildScrollView(
-                                    physics:
-                                        const NeverScrollableScrollPhysics(),
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        for (final slice in list)
-                                          paragraphAt(slice),
-                                        ?end,
-                                      ],
-                                    ),
-                                  ),
+                body: Column(
+                  children: [
+                    // Translating banner lives in the body (not the AppBar's
+                    // `bottom`) so its size change can never overflow the
+                    // AppBar's internal layout column.
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: state.translating
+                          ? _TranslationBanner(state: state)
+                          : const SizedBox(width: double.infinity),
+                    ),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final measured = constraints.biggest;
+                          var currentUnitCount = unitCount;
+                          var currentPage = page;
+                          if (measured.isFinite && measured != _viewportSize) {
+                            _viewportSize = measured;
+                            _updatePageMetrics(
+                              context,
+                              state.margins,
+                              doubleMode: doubleMode,
+                              viewportSize: measured,
+                            );
+                            _rebuildChapterPages();
+                            currentUnitCount = _unitCount();
+                            currentPage = currentUnitCount == 0
+                                ? 0
+                                : _pageIndex.clamp(0, currentUnitCount - 1);
+                            if (currentUnitCount != unitCount ||
+                                currentPage != page) {
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (mounted) setState(() {});
+                              });
+                            }
+                          }
+                          return PageSwipeDetector(
+                            onSwipe: (forward) => _turnPage(forward: forward),
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: doubleMode
+                                      ? _spreadMaxWidth
+                                      : _singleMaxWidth,
                                 ),
-                              );
+                                child: Builder(
+                                  builder: (context) {
+                                    final emptyState = _chapterPages.isEmpty
+                                        ? _EmptyChapter(
+                                            flaggedOnly: state.flaggedOnly,
+                                          )
+                                        : null;
+                                    final isLastUnit =
+                                        currentPage == currentUnitCount - 1;
 
-                              if (emptyState != null) return emptyState;
-                              if (!doubleMode) {
-                                // One page per window: no vertical scroll,
-                                // overflow is clipped, turning happens via
-                                // swipe / keys / buttons.
-                                return ClipRect(
-                                  child: SingleChildScrollView(
-                                    controller: _scrollController,
-                                    physics:
-                                        const NeverScrollableScrollPhysics(),
-                                    padding: padding,
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        for (final slice
-                                            in _chapterPages[currentPage])
-                                          paragraphAt(slice),
-                                        if (isLastUnit) endNav(),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              }
-                              // Two facing pages filled to fit the window.
-                              // Translated text that grows taller is
-                              // clipped, not scrolled.
-                              return Stack(
-                                children: [
-                                  Positioned.fill(
-                                    child: Center(
-                                      child: VerticalDivider(
-                                        width: 1,
-                                        indent: _pageTop,
-                                        endIndent: _pageTop,
-                                        color: context.colors.outlineVariant,
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned.fill(
-                                    child: ClipRect(
-                                      child: SingleChildScrollView(
-                                        controller: _scrollController,
-                                        physics:
-                                            const NeverScrollableScrollPhysics(),
-                                        padding: padding,
-                                        child: SizedBox(
-                                          height:
-                                              _pageMetrics?.size.height ?? 0,
-                                          child: Row(
+                                    Widget paragraphAt(PageSlice slice) {
+                                      final entry = parsed
+                                          .chapters[state.currentChapterIndex]
+                                          .imageEntries[slice.paragraph];
+                                      final bytes = entry == null
+                                          ? null
+                                          : parsed.imageBytes[entry];
+                                      if (bytes != null) {
+                                        // Show the original image inline at its original
+                                        // position, fitted to the column width with its
+                                        // aspect ratio preserved (no text gestures).
+                                        return Image.memory(
+                                          bytes is Uint8List
+                                              ? bytes
+                                              : Uint8List.fromList(bytes),
+                                          fit: BoxFit.contain,
+                                        );
+                                      }
+                                      return _ParagraphView(
+                                        paragraphId: 'p-${slice.paragraph}',
+                                        text:
+                                            chapter.paragraphs[slice.paragraph],
+                                        from: slice.from,
+                                        to: slice.to,
+                                        fontSize: state.fontSize,
+                                        lineHeight: state.lineHeight,
+                                        fontFamily: fontFamily,
+                                        onTranslate: _translateParagraph,
+                                        onAskAi: _askAi,
+                                        onRetranslate: (id) =>
+                                            state.retranslateParagraph(
+                                              id,
+                                              chapter.paragraphs[slice
+                                                  .paragraph],
+                                            ),
+                                      );
+                                    }
+
+                                    Widget endNav() => _ChapterEndNav(
+                                      hasNext:
+                                          index < parsed.chapters.length - 1,
+                                      hasPrev: index > 0,
+                                      onNext: () => _goToChapter(index + 1),
+                                      onPrev: () => _goToChapter(index - 1),
+                                    );
+
+                                    final padding = EdgeInsets.fromLTRB(
+                                      state.margins,
+                                      _pageTop,
+                                      state.margins,
+                                      _pageBottom,
+                                    );
+
+                                    Widget pageColumn(
+                                      List<PageSlice> list, {
+                                      Widget? end,
+                                    }) => Expanded(
+                                      child: ClipRect(
+                                        child: SingleChildScrollView(
+                                          physics:
+                                              const NeverScrollableScrollPhysics(),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
                                             crossAxisAlignment:
-                                                CrossAxisAlignment.start,
+                                                CrossAxisAlignment.stretch,
                                             children: [
-                                              pageColumn(
-                                                _chapterPages[2 * currentPage],
-                                              ),
-                                              const SizedBox(width: _spreadGap),
-                                              pageColumn(
-                                                _chapterPages[2 * currentPage +
-                                                    1],
-                                                end: isLastUnit
-                                                    ? endNav()
-                                                    : null,
-                                              ),
+                                              for (final slice in list)
+                                                paragraphAt(slice),
+                                              ?end,
                                             ],
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
-                        ),
+                                    );
+
+                                    if (emptyState != null) return emptyState;
+                                    if (state.scrollMode == 'scroll') {
+                                      // The whole chapter as one continuous,
+                                      // vertically scrollable column.
+                                      return SingleChildScrollView(
+                                        controller: _scrollController,
+                                        padding: padding,
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            for (final slice
+                                                in _chapterPages.isEmpty
+                                                    ? const <PageSlice>[]
+                                                    : _chapterPages[0])
+                                              paragraphAt(slice),
+                                            if (isLastUnit) endNav(),
+                                          ],
+                                        ),
+                                      );
+                                    }
+                                    if (!doubleMode) {
+                                      // One page per window: no vertical scroll,
+                                      // overflow is clipped, turning happens via
+                                      // swipe / keys / buttons.
+                                      return ClipRect(
+                                        child: SingleChildScrollView(
+                                          controller: _scrollController,
+                                          physics:
+                                              const NeverScrollableScrollPhysics(),
+                                          padding: padding,
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              for (final slice
+                                                  in _chapterPages[currentPage])
+                                                paragraphAt(slice),
+                                              if (isLastUnit) endNav(),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                    // Two facing pages filled to fit the window.
+                                    // Translated text that grows taller is
+                                    // clipped, not scrolled.
+                                    return Stack(
+                                      children: [
+                                        Positioned.fill(
+                                          child: Center(
+                                            child: VerticalDivider(
+                                              width: 1,
+                                              indent: _pageTop,
+                                              endIndent: _pageTop,
+                                              color:
+                                                  context.colors.outlineVariant,
+                                            ),
+                                          ),
+                                        ),
+                                        Positioned.fill(
+                                          child: ClipRect(
+                                            child: SingleChildScrollView(
+                                              controller: _scrollController,
+                                              physics:
+                                                  const NeverScrollableScrollPhysics(),
+                                              padding: padding,
+                                              child: SizedBox(
+                                                height:
+                                                    _pageMetrics?.size.height ??
+                                                    0,
+                                                child: Row(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    pageColumn(
+                                                      _chapterPages[2 *
+                                                          currentPage],
+                                                    ),
+                                                    const SizedBox(
+                                                      width: _spreadGap,
+                                                    ),
+                                                    pageColumn(
+                                                      _chapterPages[2 *
+                                                              currentPage +
+                                                          1],
+                                                      end: isLastUnit
+                                                          ? endNav()
+                                                          : null,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -2140,7 +2261,87 @@ Widget _retranslateButton(ColorScheme scheme, Future<void> Function() onTap) {
   );
 }
 
-/// "Translating…" with a small spinner.
+/// Banner shown above the reader while a page translation is running:
+/// paragraph counter, live progress bar, percentage and a cancel action.
+class _TranslationBanner extends StatelessWidget {
+  const _TranslationBanner({required this.state});
+
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final done = state.translationDoneParagraphs;
+    final total = state.translationTotalParagraphs;
+    final fraction = total > 0 ? (done / total).clamp(0.0, 1.0) : null;
+    final percent = fraction == null ? null : (fraction * 100).round();
+    final scheme = context.colors;
+    return Material(
+      color: scheme.primaryContainer.withValues(alpha: 0.35),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation(scheme.primary),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    state.translationProgress ?? 'Translating page…',
+                    style: context.texts.bodySmall?.copyWith(
+                      color: scheme.onPrimaryContainer,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (percent != null) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    '$percent%',
+                    style: context.texts.labelMedium?.copyWith(
+                      color: scheme.primary,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+                TextButton(
+                  onPressed: state.cancelTranslation,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: scheme.error,
+                  ),
+                  child: const Text('Cancel'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: fraction,
+                minHeight: 4,
+                backgroundColor: scheme.primary.withValues(alpha: 0.15),
+                valueColor: AlwaysStoppedAnimation(scheme.primary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _TranslatingRow extends StatelessWidget {
   const _TranslatingRow();
 
@@ -2661,6 +2862,14 @@ class _ReaderControlsSheet extends StatelessWidget {
                   selected: state.pageView,
                   onSelected: state.setPageView,
                   children: [choice('Single'), choice('Two')],
+                ),
+                choiceRow(
+                  icon: Icons.swap_vert_rounded,
+                  label: 'Scroll',
+                  values: const ['paged', 'scroll'],
+                  selected: state.scrollMode,
+                  onSelected: state.setScrollMode,
+                  children: [choice('Paged'), choice('Scroll')],
                 ),
                 choiceRow(
                   icon: Icons.translate_rounded,

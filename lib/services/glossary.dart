@@ -31,15 +31,14 @@ class GlossaryEntry {
     bool? caseSensitive,
     bool? isRegex,
     bool? wholeWord,
-  }) =>
-      GlossaryEntry(
-        source: source ?? this.source,
-        target: target ?? this.target,
-        note: note ?? this.note,
-        caseSensitive: caseSensitive ?? this.caseSensitive,
-        isRegex: isRegex ?? this.isRegex,
-        wholeWord: wholeWord ?? this.wholeWord,
-      );
+  }) => GlossaryEntry(
+    source: source ?? this.source,
+    target: target ?? this.target,
+    note: note ?? this.note,
+    caseSensitive: caseSensitive ?? this.caseSensitive,
+    isRegex: isRegex ?? this.isRegex,
+    wholeWord: wholeWord ?? this.wholeWord,
+  );
 
   RegExp? toRegExp() {
     if (source.isEmpty) return null;
@@ -58,22 +57,22 @@ class GlossaryEntry {
   }
 
   Map<String, dynamic> toJson() => {
-        'source': source,
-        'target': target,
-        'note': note,
-        'caseSensitive': caseSensitive,
-        'isRegex': isRegex,
-        'wholeWord': wholeWord,
-      };
+    'source': source,
+    'target': target,
+    'note': note,
+    'caseSensitive': caseSensitive,
+    'isRegex': isRegex,
+    'wholeWord': wholeWord,
+  };
 
   factory GlossaryEntry.fromJson(Map<String, dynamic> json) => GlossaryEntry(
-        source: json['source'] as String? ?? '',
-        target: json['target'] as String? ?? '',
-        note: json['note'] as String? ?? '',
-        caseSensitive: json['caseSensitive'] as bool? ?? false,
-        isRegex: json['isRegex'] as bool? ?? false,
-        wholeWord: json['wholeWord'] as bool? ?? true,
-      );
+    source: json['source'] as String? ?? '',
+    target: json['target'] as String? ?? '',
+    note: json['note'] as String? ?? '',
+    caseSensitive: json['caseSensitive'] as bool? ?? false,
+    isRegex: json['isRegex'] as bool? ?? false,
+    wholeWord: json['wholeWord'] as bool? ?? true,
+  );
 }
 
 /// Text with glossary hits replaced by `{gN}` tokens (plus which terms were
@@ -98,9 +97,7 @@ class Glossary {
 
   /// Longest-first so multi-word phrases win over their substrings.
   List<GlossaryEntry> _active() {
-    final act = entries
-        .where((e) => e.source.trim().isNotEmpty)
-        .toList()
+    final act = entries.where((e) => e.source.trim().isNotEmpty).toList()
       ..sort((a, b) => b.source.length.compareTo(a.source.length));
     return act;
   }
@@ -157,11 +154,8 @@ class Glossary {
   }
 
   static Glossary fromJson(List<dynamic> json) => Glossary(
-        json
-            .whereType<Map<String, dynamic>>()
-            .map(GlossaryEntry.fromJson)
-            .toList(),
-      );
+    json.whereType<Map<String, dynamic>>().map(GlossaryEntry.fromJson).toList(),
+  );
 
   List<Map<String, dynamic>> toJson() =>
       entries.map((e) => e.toJson()).toList();

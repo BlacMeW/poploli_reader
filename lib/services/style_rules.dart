@@ -107,7 +107,9 @@ class TranslationStyle {
   static TranslationStyle decode(String? json) {
     if (json == null) return const TranslationStyle();
     try {
-      return TranslationStyle._fromMap(jsonDecode(json) as Map<String, dynamic>);
+      return TranslationStyle._fromMap(
+        jsonDecode(json) as Map<String, dynamic>,
+      );
     } catch (_) {
       return const TranslationStyle();
     }
@@ -157,8 +159,7 @@ String _knowledgeRules(String targetLang, TranslationStyle style) {
                 'one register through a chapter',
   };
   final audience = switch (style.sutaAudience) {
-    'student' =>
-      'READERS: students of the subject: use the terms their textbooks use and keep definitions word for word exact',
+    'student' => 'READERS: students of the subject: use the terms their textbooks use and keep definitions word for word exact',
     'expert' => "READERS: people who know the field: use the field's established terms without explaining them",
     _ =>
       my
@@ -202,10 +203,15 @@ String _knowledgeRules(String targetLang, TranslationStyle style) {
       '2. TERMS: $terms. The same term is translated the same way every time; a term in the glossary or the notes wins. '
       '3. NUMBERS: $digits. Keep every figure, unit, date, percentage, formula, citation and reference exactly: '
       'never round, convert or reorder them. '
-      '4. REASONING: keep the order of the argument. Words of cause, condition, contrast and conclusion (because, if, '
+      '4. FLUENCY: write like a Burmese author writing for Burmese readers, not like a machine: '
+      'rebuild each sentence in natural Burmese word order instead of copying the English order clause by clause; '
+      'one idea per sentence, joined by natural connectives (ဒါကြောင့်, ဒါပေမဲ့, အဲဒီတော့, —) only where the sense needs them; '
+      'prefer common Burmese words and phrasing a reader meets in a good Burmese book; never transliterate an English '
+      'idiom — say what it means. '
+      '5. REASONING: keep the order of the argument. Words of cause, condition, contrast and conclusion (because, if, '
       'unless, however, therefore) stay, since they carry the logic; split an over-long sentence into two or three in '
       'the same order rather than tangle it; keep lists, steps and their numbering. '
-      '5. FAITHFUL: add no explanation, example, emphasis or opinion the source lacks and drop nothing; a hedge (may, '
+      '6. FAITHFUL: add no explanation, example, emphasis or opinion the source lacks and drop nothing; a hedge (may, '
       'probably, about, some) stays a hedge; a quotation stays a quotation; titles of works keep their original in '
       'brackets when translated.';
 }
@@ -213,7 +219,8 @@ String _knowledgeRules(String targetLang, TranslationStyle style) {
 /// The literary and aesthetic (ရသ) rules for Burmese.
 String _rasaRules(TranslationStyle style) {
   final intensity = switch (style.rasaLevel) {
-    'strong' => 'Strong: reshape sentences freely for beauty and natural Burmese flow',
+    'strong' =>
+      'Strong: reshape sentences freely for beauty and natural Burmese flow',
     'light' => 'Light: stay close to the source wording and only smooth what reads awkwardly',
     _ => 'Balanced: natural, crafted Burmese that still follows the source closely',
   };
@@ -224,7 +231,8 @@ String _rasaRules(TranslationStyle style) {
     _ => 'mirror the source: spoken where it is casual, formal where it is formal; dialogue always sounds spoken',
   };
   final rhythmRule = switch (style.rasaRhythm) {
-    'tight' => 'compact and measured (ကျစ်လစ်စည်းဝါး): short clauses, no sprawl',
+    'tight' =>
+      'compact and measured (ကျစ်လစ်စည်းဝါး): short clauses, no sprawl',
     'direct' => 'clear and direct (ရိုးရှင်းတိုက်ရိုက်): plain sentence order, easy to follow',
     _ => 'smooth and flowing (ပြေပြစ်စီးဆင်းမှု): sentences that read aloud easily; split an over-long sentence where Burmese needs it',
   };
@@ -237,6 +245,10 @@ String _rasaRules(TranslationStyle style) {
       '1. VOICE (ဟန်): $voiceRule. '
       '2. RHYTHM: $rhythmRule. '
       '3. DICTION: $dictionRule. '
-      '4. FAITHFUL: style never changes meaning — add no ideas, images or connectors (ထို့ကြောင့်, သို့သော်, ရကား) the source lacks, '
+      '4. FLUENCY: sentences must read like Burmese prose, not translated English: natural Burmese word order, '
+      'one clear idea per sentence, an over-long source sentence split where Burmese needs it; never copy English '
+      'idioms literally — render the meaning in Burmese idiom; do not repeat the same ending or connective '
+      'mechanically in consecutive sentences. '
+      '5. FAITHFUL: style never changes meaning — add no ideas, images or connectors (ထို့ကြောင့်, သို့သော်, ရကား) the source lacks, '
       'and drop nothing; keep names, numbers and terms exactly.';
 }

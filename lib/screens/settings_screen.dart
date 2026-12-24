@@ -225,7 +225,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   strokeWidth: 2,
                                 ),
                               )
-                            : const Icon(Icons.wifi_tethering_rounded, size: 18),
+                            : const Icon(
+                                Icons.wifi_tethering_rounded,
+                                size: 18,
+                              ),
                         label: Text(_testing ? 'Testing…' : 'Test connection'),
                         style: _actionButtonStyle(colors),
                       ),
@@ -332,42 +335,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             clipBehavior: Clip.antiAlias,
             child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                _FontSizeRow(value: state.fontSize),
-                Divider(height: 1, color: _hairlineDivider),
-                _LineHeightRow(value: state.lineHeight),
-                Divider(height: 1, color: _hairlineDivider),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Serif font'),
-                  subtitle: const Text('Off uses a sans-serif typeface'),
-                  value: FontFamily.fromName(state.fontFamily) == FontFamily.serif,
-                  onChanged: (v) => state.setFontFamily(
-                    v ? FontFamily.serif.name : FontFamily.sans.name,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                children: [
+                  _FontSizeRow(value: state.fontSize),
+                  Divider(height: 1, color: _hairlineDivider),
+                  _LineHeightRow(value: state.lineHeight),
+                  Divider(height: 1, color: _hairlineDivider),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Serif font'),
+                    subtitle: const Text('Off uses a sans-serif typeface'),
+                    value:
+                        FontFamily.fromName(state.fontFamily) ==
+                        FontFamily.serif,
+                    onChanged: (v) => state.setFontFamily(
+                      v ? FontFamily.serif.name : FontFamily.sans.name,
+                    ),
                   ),
-                ),
-                Divider(height: 1, color: _hairlineDivider),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Show grammar notes'),
-                  subtitle: const Text('Display AI notes below translations'),
-                  value: state.showNotes,
-                  onChanged: state.setShowNotes,
-                ),
-                Divider(height: 1, color: _hairlineDivider),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Auto-translate current page'),
-                  subtitle: const Text(
-                    'Automatically translate the current page sentence by sentence',
+                  Divider(height: 1, color: _hairlineDivider),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Show grammar notes'),
+                    subtitle: const Text('Display AI notes below translations'),
+                    value: state.showNotes,
+                    onChanged: state.setShowNotes,
                   ),
-                  value: state.autoTranslate,
-                  onChanged: state.setAutoTranslate,
-                ),
-              ],
-            ),
+                  Divider(height: 1, color: _hairlineDivider),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Auto-translate current page'),
+                    subtitle: const Text(
+                      'Automatically translate the current page sentence by sentence',
+                    ),
+                    value: state.autoTranslate,
+                    onChanged: state.setAutoTranslate,
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -554,9 +559,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (!mounted) return;
     setState(() => _saving = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Settings saved')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Settings saved')));
   }
 }
 
@@ -566,8 +570,10 @@ class _TestResult {
 
   const _TestResult({required this.success, required this.message});
 
-  factory _TestResult.ok(String reply) =>
-      _TestResult(success: true, message: 'Connection OK — model replied: "$reply"');
+  factory _TestResult.ok(String reply) => _TestResult(
+    success: true,
+    message: 'Connection OK — model replied: "$reply"',
+  );
 
   factory _TestResult.failed(String message) =>
       _TestResult(success: false, message: 'Connection failed: $message');
@@ -608,7 +614,9 @@ class _TestResultBanner extends StatelessWidget {
             child: SelectableText(
               result.message,
               style: context.texts.bodySmall?.copyWith(
-                color: result.success ? colors.onSurface : colors.onErrorContainer,
+                color: result.success
+                    ? colors.onSurface
+                    : colors.onErrorContainer,
                 height: 1.35,
               ),
             ),
@@ -677,7 +685,11 @@ class _FontSizeRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Icon(Icons.format_size_rounded, size: 20, color: context.colors.onSurfaceVariant),
+          Icon(
+            Icons.format_size_rounded,
+            size: 20,
+            color: context.colors.onSurfaceVariant,
+          ),
           const SizedBox(width: 10),
           const Text('Font size'),
           Expanded(
@@ -709,7 +721,11 @@ class _LineHeightRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Icon(Icons.vertical_align_center_rounded, size: 20, color: context.colors.onSurfaceVariant),
+          Icon(
+            Icons.vertical_align_center_rounded,
+            size: 20,
+            color: context.colors.onSurfaceVariant,
+          ),
           const SizedBox(width: 10),
           const Text('Line height'),
           Expanded(
@@ -744,10 +760,7 @@ class _ValueChip extends StatelessWidget {
         color: context.colors.surfaceBright,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Text(
-        label,
-        style: context.texts.labelMedium,
-      ),
+      child: Text(label, style: context.texts.labelMedium),
     );
   }
 }

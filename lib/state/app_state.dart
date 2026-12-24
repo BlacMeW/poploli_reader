@@ -355,6 +355,9 @@ class AppState extends ChangeNotifier {
   String _pageView = 'single';
   String get pageView => _pageView;
 
+  String _scrollMode = 'paged';
+  String get scrollMode => _scrollMode;
+
   Future<void> loadReaderPrefs() async {
     _autoTranslate = await repo.loadAutoTranslate();
     _showNotes = await repo.loadShowNotes();
@@ -365,6 +368,7 @@ class AppState extends ChangeNotifier {
     _readTheme = await repo.loadReadTheme();
     _margins = await repo.loadMargins();
     _pageView = await repo.loadPageView();
+    _scrollMode = await repo.loadScrollMode();
     _bilingualMode = await repo.loadBilingualMode();
     _style = await repo.loadTranslationStyle();
     notifyListeners();
@@ -415,6 +419,12 @@ class AppState extends ChangeNotifier {
   Future<void> setPageView(String v) async {
     _pageView = v;
     await repo.savePageView(v);
+    notifyListeners();
+  }
+
+  Future<void> setScrollMode(String v) async {
+    _scrollMode = v;
+    await repo.saveScrollMode(v);
     notifyListeners();
   }
 

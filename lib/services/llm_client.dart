@@ -23,7 +23,9 @@ class LlmClient {
     String? context,
   }) async {
     if (!config.isConfigured) {
-      throw const LlmException('AI provider is not configured. Open Settings to set the Base URL and model.');
+      throw const LlmException(
+        'AI provider is not configured. Open Settings to set the Base URL and model.',
+      );
     }
     if (paragraphs.isEmpty) return const {};
 
@@ -32,13 +34,19 @@ class LlmClient {
         .map((e) => '<p id="${e.key}">${_escape(e.value)}</p>')
         .join('\n');
 
-    final systemPrompt = '''
+    final myTarget = isBurmese(config.targetLanguageName);
+    const myFluency =
+        '- Write natural, fluent Burmese: Burmese word order, clear wording, smooth readable sentences — '
+        'never word-for-word translation-ese.\n';
+
+    final systemPrompt =
+        '''
 You are a professional literary translator inside an ebook reader.
 Translate the user's paragraphs into ${config.targetLanguageName}.
 
 Rules:
 - ${config.styleRules.isEmpty ? styleRulesFor(config.targetLanguageName, BookKind.fiction) : config.styleRules}
-- Keep names and terms consistent across the batch.
+${myTarget ? myFluency : ''}- Keep names and terms consistent across the batch.
 - Do NOT add commentary outside the JSON output.
 - Respond with ONLY a JSON array, no markdown fences.
 - Return exactly ${paragraphs.length} items — one per input paragraph, in the same order. Never merge, skip or split paragraphs.
@@ -47,7 +55,7 @@ Rules:
 
     final contextBlock = (context != null && context.trim().isNotEmpty)
         ? 'For terminology and tone consistency, here is the previous '
-            'translation (do NOT translate it again):\n"""\n${context.trim()}\n"""\n\n'
+              'translation (do NOT translate it again):\n"""\n${context.trim()}\n"""\n\n'
         : '';
 
     final userPrompt =
@@ -69,15 +77,13 @@ Rules:
   Future<String> testConnection({required LlmConfig config}) async {
     if (!config.isConfigured) {
       throw const LlmException(
-          'AI provider is not configured. Open Settings to set the Base URL and model.');
+        'AI provider is not configured. Open Settings to set the Base URL and model.',
+      );
     }
     final content = await _chat(
       config: config,
       messages: [
-        {
-          'role': 'user',
-          'content': 'Reply with the single word: ready',
-        },
+        {'role': 'user', 'content': 'Reply with the single word: ready'},
       ],
     );
     return content.trim();
@@ -94,7 +100,9 @@ Rules:
         'Set the Base URL first (e.g. http://localhost:8000/v1 for oMLX).',
       );
     }
-    final normalized = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+    final normalized = base.endsWith('/')
+        ? base.substring(0, base.length - 1)
+        : base;
     final url = '$normalized/models';
 
     final key = config.apiKey.trim();
@@ -105,7 +113,8 @@ Rules:
 
     http.Response response;
     try {
-      response = await _http.get(Uri.parse(url), headers: headers)
+      response = await _http
+          .get(Uri.parse(url), headers: headers)
           .timeout(const Duration(seconds: 30));
     } catch (e) {
       throw LlmException(
@@ -126,13 +135,18 @@ Rules:
       if (data == null) {
         throw const LlmException('AI provider response had no "data" field.');
       }
-      final ids = data
-          .map((item) => item is Map<String, dynamic> ? item['id']?.toString() : null)
-          .whereType<String>()
-          .where((id) => id.isNotEmpty)
-          .toSet()
-          .toList()
-        ..sort();
+      final ids =
+          data
+              .map(
+                (item) => item is Map<String, dynamic>
+                    ? item['id']?.toString()
+                    : null,
+              )
+              .whereType<String>()
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList()
+            ..sort();
       return ids;
     } on LlmException {
       rethrow;
@@ -147,19 +161,18 @@ Rules:
   Future<String> draftBookNotes({
     required LlmConfig config,
     required String userPrompt,
-  }) =>
-      _chat(
-        config: config,
-        messages: [
-          {
-            'role': 'system',
-            'content':
-                'You draft concise reading notes that help a reader understand a book they are about to read. '
-                    'You write plain prose or short bullet points only — no headings, no markdown fences, no commentary about yourself.',
-          },
-          {'role': 'user', 'content': userPrompt},
-        ],
-      );
+  }) => _chat(
+    config: config,
+    messages: [
+      {
+        'role': 'system',
+        'content':
+            'You draft concise reading notes that help a reader understand a book they are about to read. '
+            'You write plain prose or short bullet points only — no headings, no markdown fences, no commentary about yourself.',
+      },
+      {'role': 'user', 'content': userPrompt},
+    ],
+  );
 
   /// Ask a free-form question about a passage (interactive explanation).
   Future<String> askAboutPassage({
@@ -168,7 +181,9 @@ Rules:
     required String question,
   }) async {
     if (!config.isConfigured) {
-      throw const LlmException('AI provider is not configured. Open Settings to set the Base URL and model.');
+      throw const LlmException(
+        'AI provider is not configured. Open Settings to set the Base URL and model.',
+      );
     }
     final content = await _chat(
       config: config,
@@ -176,11 +191,11 @@ Rules:
         {
           'role': 'system',
           'content':
-              'You are a helpful reading companion inside an ebook reader. Answer the user\'s question about the given passage concisely, in the same language as the question. If the question is about meaning, also offer a natural translation into ${config.targetLanguageName} when helpful.'
+              'You are a helpful reading companion inside an ebook reader. Answer the user\'s question about the given passage concisely, in the same language as the question. If the question is about meaning, also offer a natural translation into ${config.targetLanguageName} when helpful.',
         },
         {
           'role': 'user',
-          'content': 'Passage:\n"""\n$passage\n"""\n\nQuestion: $question'
+          'content': 'Passage:\n"""\n$passage\n"""\n\nQuestion: $question',
         },
       ],
     );
@@ -192,7 +207,9 @@ Rules:
     required List<Map<String, String>> messages,
   }) async {
     final base = config.baseUrl.trim();
-    final normalized = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+    final normalized = base.endsWith('/')
+        ? base.substring(0, base.length - 1)
+        : base;
     final url = '$normalized/chat/completions';
 
     final key = config.apiKey.trim();
@@ -205,15 +222,17 @@ Rules:
 
     http.Response response;
     try {
-      response = await _http.post(
-        Uri.parse(url),
-        headers: headers,
-        body: jsonEncode({
-          'model': config.model.trim(),
-          'messages': messages,
-          'temperature': 0.3,
-        }),
-      ).timeout(const Duration(seconds: 90));
+      response = await _http
+          .post(
+            Uri.parse(url),
+            headers: headers,
+            body: jsonEncode({
+              'model': config.model.trim(),
+              'messages': messages,
+              'temperature': 0.3,
+            }),
+          )
+          .timeout(const Duration(seconds: 90));
     } catch (e) {
       throw LlmException('Network error contacting AI provider: $e');
     }
@@ -283,9 +302,7 @@ Rules:
         // actually asked for; weaker models renumber or hallucinate ids,
         // which previously produced translations keyed by ids no UI element
         // knows about (chapter then looked "not translated").
-        final id = (rawId != null && idSet.contains(rawId))
-            ? rawId
-            : null;
+        final id = (rawId != null && idSet.contains(rawId)) ? rawId : null;
         if (id != null) {
           results[id] = TranslationResult(
             paragraphId: id,
@@ -320,7 +337,9 @@ Rules:
       return results;
     } catch (e) {
       if (e is LlmException) rethrow;
-      throw LlmException('Failed to parse translation JSON: $e\nRaw: ${_shortError(content)}');
+      throw LlmException(
+        'Failed to parse translation JSON: $e\nRaw: ${_shortError(content)}',
+      );
     }
   }
 
