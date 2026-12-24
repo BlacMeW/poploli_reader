@@ -20,8 +20,7 @@ class GlossarySheet extends StatefulWidget {
 }
 
 class _GlossarySheetState extends State<GlossarySheet> {
-  Future<void> _save(Glossary g) =>
-      context.read<AppState>().saveGlossary(g);
+  Future<void> _save(Glossary g) => context.read<AppState>().saveGlossary(g);
 
   Future<void> _addOrEdit({GlossaryEntry? existing, int? index}) async {
     final entry = await showDialog<GlossaryEntry>(
@@ -213,12 +212,15 @@ class _EntryDialog extends StatefulWidget {
 }
 
 class _EntryDialogState extends State<_EntryDialog> {
-  late final TextEditingController _source =
-      TextEditingController(text: widget.initial?.source ?? '');
-  late final TextEditingController _target =
-      TextEditingController(text: widget.initial?.target ?? '');
-  late final TextEditingController _note =
-      TextEditingController(text: widget.initial?.note ?? '');
+  late final TextEditingController _source = TextEditingController(
+    text: widget.initial?.source ?? '',
+  );
+  late final TextEditingController _target = TextEditingController(
+    text: widget.initial?.target ?? '',
+  );
+  late final TextEditingController _note = TextEditingController(
+    text: widget.initial?.note ?? '',
+  );
   late bool _wholeWord = widget.initial?.wholeWord ?? true;
   late bool _caseSensitive = widget.initial?.caseSensitive ?? false;
   late bool _isRegex = widget.initial?.isRegex ?? false;
@@ -251,12 +253,13 @@ class _EntryDialogState extends State<_EntryDialog> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final sourceValid = _source.text.trim().isNotEmpty;
-    final regexValid = !_isRegex ||
+    final regexValid =
+        !_isRegex ||
         GlossaryEntry(
-                source: _source.text.trim(),
-                target: _target.text.trim(),
-                isRegex: true,
-        ).toRegExp() !=
+              source: _source.text.trim(),
+              target: _target.text.trim(),
+              isRegex: true,
+            ).toRegExp() !=
             null;
     final canSave = sourceValid && regexValid;
     return AlertDialog(
@@ -335,7 +338,6 @@ class _EntryDialogState extends State<_EntryDialog> {
   }
 }
 
-
 /// Picker dialog listing auto-suggested glossary candidates from the open
 /// chapter. Pops with the tapped [GlossarySuggestion], null when cancelled.
 class _SuggestDialog extends StatelessWidget {
@@ -373,10 +375,7 @@ class _SuggestDialog extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
               trailing: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 2,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
                   color: colors.primaryContainer.withValues(alpha: 0.4),
                   borderRadius: BorderRadius.circular(999),

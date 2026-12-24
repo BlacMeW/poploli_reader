@@ -38,9 +38,8 @@ class LibraryScreen extends StatelessWidget {
     } catch (e) {
       // Surface any picker failure (plugin error, unsupported platform, etc.)
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('File picker error: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('File picker error: $e')));
       }
       return;
     }
@@ -57,9 +56,8 @@ class LibraryScreen extends StatelessWidget {
       }
     } catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not open book: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Could not open book: $e')));
       }
     }
   }
@@ -76,9 +74,9 @@ class LibraryScreen extends StatelessWidget {
           IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Settings',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const SettingsScreen()),
-            ),
+            onPressed: () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const SettingsScreen())),
           ),
           const SizedBox(width: 4),
         ],
@@ -91,13 +89,13 @@ class LibraryScreen extends StatelessWidget {
       body: !state.libraryLoaded
           ? const Center(child: CircularProgressIndicator())
           : books.isEmpty
-              ? _EmptyLibrary(onImport: () => _importBook(context, state))
-              : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-                  itemCount: books.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 12),
-                  itemBuilder: (context, i) => _BookTile(book: books[i]),
-                ),
+          ? _EmptyLibrary(onImport: () => _importBook(context, state))
+          : ListView.separated(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+              itemCount: books.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 12),
+              itemBuilder: (context, i) => _BookTile(book: books[i]),
+            ),
     );
   }
 }
@@ -132,8 +130,9 @@ class _EmptyLibrary extends StatelessWidget {
             const SizedBox(height: 24),
             Text(
               'Your library is empty',
-              style: context.texts.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700),
+              style: context.texts.titleLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
             ),
             const SizedBox(height: 8),
             Text(
@@ -178,7 +177,10 @@ class _BookTile extends StatelessWidget {
           color: colors.errorContainer,
           borderRadius: BorderRadius.circular(14),
         ),
-        child: Icon(Icons.delete_outline_rounded, color: colors.onErrorContainer),
+        child: Icon(
+          Icons.delete_outline_rounded,
+          color: colors.onErrorContainer,
+        ),
       ),
       confirmDismiss: (_) => showDialog<bool>(
         context: context,
@@ -220,8 +222,9 @@ class _BookTile extends StatelessWidget {
                         book.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: context.texts.titleSmall
-                            ?.copyWith(fontWeight: FontWeight.w700),
+                        style: context.texts.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                       if (book.author != null && book.author!.isNotEmpty) ...[
                         const SizedBox(height: 2),
@@ -229,8 +232,9 @@ class _BookTile extends StatelessWidget {
                           book.author!,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: context.texts.bodySmall
-                              ?.copyWith(color: colors.onSurfaceVariant),
+                          style: context.texts.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
                         ),
                       ],
                       const SizedBox(height: 8),
@@ -245,7 +249,9 @@ class _BookTile extends StatelessWidget {
                             icon: Icon(
                               Icons.more_horiz_rounded,
                               size: 18,
-                              color: colors.onSurfaceVariant.withValues(alpha: 0.7),
+                              color: colors.onSurfaceVariant.withValues(
+                                alpha: 0.7,
+                              ),
                             ),
                             onSelected: (kind) =>
                                 state.setBookKindFor(book, kind),
@@ -269,8 +275,9 @@ class _BookTile extends StatelessWidget {
                                 child: LinearProgressIndicator(
                                   value: progress,
                                   minHeight: 5,
-                                  backgroundColor:
-                                      colors.primary.withValues(alpha: 0.15),
+                                  backgroundColor: colors.primary.withValues(
+                                    alpha: 0.15,
+                                  ),
                                   valueColor: AlwaysStoppedAnimation<Color>(
                                     colors.primary,
                                   ),
@@ -312,7 +319,11 @@ class _BookTile extends StatelessWidget {
     );
   }
 
-  Future<void> _openBook(BuildContext context, AppState state, Book book) async {
+  Future<void> _openBook(
+    BuildContext context,
+    AppState state,
+    Book book,
+  ) async {
     await state.openBook(book);
     if (!context.mounted) return;
     if (state.parseError != null) {
@@ -321,9 +332,8 @@ class _BookTile extends StatelessWidget {
       );
       return;
     }
-    await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ReaderScreen(book: book)),
-    );
+    await Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => ReaderScreen(book: book)));
   }
 }
 
@@ -415,7 +425,8 @@ class _BookKindBadge extends StatelessWidget {
       builder: (context, snapshot) {
         final kind = snapshot.data ?? BookKind.fiction;
         return Tooltip(
-          message: 'Translation type: ${kind == BookKind.fiction ? 'ရသ (fiction)' : 'သုတ (non-fiction)'}',
+          message:
+              'Translation type: ${kind == BookKind.fiction ? 'ရသ (fiction)' : 'သုတ (non-fiction)'}',
           child: InkWell(
             borderRadius: BorderRadius.circular(6),
             onTap: () => _pickKind(context, state, kind),
@@ -454,9 +465,7 @@ class _BookKindBadge extends StatelessWidget {
               value: k,
               groupValue: current,
               title: Text(
-                k == BookKind.fiction
-                    ? 'ရသ · Fiction'
-                    : 'သုတ · Non-fiction',
+                k == BookKind.fiction ? 'ရသ · Fiction' : 'သုတ · Non-fiction',
               ),
               onChanged: (value) => Navigator.of(ctx).pop(value),
             ),

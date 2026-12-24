@@ -15,10 +15,8 @@ enum FontFamily {
 
   const FontFamily(this.name, this.families);
 
-  static FontFamily fromName(String value) => FontFamily.values.firstWhere(
-        (f) => f.name == value,
-        orElse: () => serif,
-      );
+  static FontFamily fromName(String value) =>
+      FontFamily.values.firstWhere((f) => f.name == value, orElse: () => serif);
 }
 
 /// Metadata for an imported ebook.
@@ -60,27 +58,27 @@ class Book {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'author': author,
-        'filePath': filePath,
-        'format': format.name,
-        'addedAt': addedAt.toIso8601String(),
-        'lastReadProgress': lastReadProgress,
-      };
+    'id': id,
+    'title': title,
+    'author': author,
+    'filePath': filePath,
+    'format': format.name,
+    'addedAt': addedAt.toIso8601String(),
+    'lastReadProgress': lastReadProgress,
+  };
 
   factory Book.fromJson(Map<String, dynamic> json) => Book(
-        id: json['id'] as String,
-        title: json['title'] as String,
-        author: json['author'] as String?,
-        filePath: json['filePath'] as String,
-        format: BookFormat.values.firstWhere(
-          (f) => f.name == json['format'],
-          orElse: () => BookFormat.txt,
-        ),
-        addedAt: DateTime.parse(json['addedAt'] as String),
-        lastReadProgress: (json['lastReadProgress'] as num?)?.toDouble() ?? 0,
-      );
+    id: json['id'] as String,
+    title: json['title'] as String,
+    author: json['author'] as String?,
+    filePath: json['filePath'] as String,
+    format: BookFormat.values.firstWhere(
+      (f) => f.name == json['format'],
+      orElse: () => BookFormat.txt,
+    ),
+    addedAt: DateTime.parse(json['addedAt'] as String),
+    lastReadProgress: (json['lastReadProgress'] as num?)?.toDouble() ?? 0,
+  );
 }
 
 /// A single chapter extracted from a book file.
@@ -89,10 +87,15 @@ class BookChapter {
   final String title;
   final List<String> paragraphs;
 
+  /// Paragraph index -> zip entry name of an inline image rendered in place
+  /// of text. The paragraph string itself stays empty for these slots.
+  final Map<int, String> imageEntries;
+
   const BookChapter({
     required this.id,
     required this.title,
     required this.paragraphs,
+    this.imageEntries = const {},
   });
 
   int get paragraphCount => paragraphs.length;
@@ -104,10 +107,15 @@ class ParsedBook {
   final String? author;
   final List<BookChapter> chapters;
 
+  /// Zip entry name -> raw image bytes, for the inline images referenced by
+  /// [BookChapter.imageEntries]. Empty for PDF/HTML books.
+  final Map<String, List<int>> imageBytes;
+
   const ParsedBook({
     required this.title,
     this.author,
     required this.chapters,
+    this.imageBytes = const {},
   });
 }
 
@@ -141,8 +149,7 @@ class LlmConfig {
 
   /// Whether the minimum settings needed to call the provider are present.
   /// The API key is optional — local providers like oMLX/Ollama don't need one.
-  bool get isConfigured =>
-      baseUrl.trim().isNotEmpty && model.trim().isNotEmpty;
+  bool get isConfigured => baseUrl.trim().isNotEmpty && model.trim().isNotEmpty;
 
   LlmConfig copyWith({
     String? baseUrl,

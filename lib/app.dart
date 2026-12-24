@@ -31,9 +31,7 @@ class SheetHandle extends StatelessWidget {
         width: 36,
         height: 4,
         decoration: BoxDecoration(
-          color: Theme.of(context)
-              .colorScheme
-              .onSurface
+          color: Theme.of(context).colorScheme.onSurface
               .withValues(alpha: 0.24),
           borderRadius: BorderRadius.circular(2),
         ),
@@ -57,8 +55,9 @@ class PoploliApp extends StatelessWidget {
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme,
-      scaffoldBackgroundColor:
-          isDark ? AppColors.darkScaffold : AppColors.lightScaffold,
+      scaffoldBackgroundColor: isDark
+          ? AppColors.darkScaffold
+          : AppColors.lightScaffold,
       textTheme: GoogleFonts.interTextTheme(
         isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
       ),
@@ -99,7 +98,9 @@ class PoploliApp extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: isDark ? AppColors.surfaceBright : const Color(0xFF322F3B),
+        backgroundColor: isDark
+            ? AppColors.surfaceBright
+            : const Color(0xFF322F3B),
         contentTextStyle: GoogleFonts.inter(
           color: isDark ? AppColors.lightScaffold : Colors.white,
           fontSize: 14,
@@ -108,7 +109,9 @@ class PoploliApp extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
       dividerTheme: DividerThemeData(
-        color: isDark ? AppColors.hairline : scheme.outlineVariant.withValues(alpha: 0.5),
+        color: isDark
+            ? AppColors.hairline
+            : scheme.outlineVariant.withValues(alpha: 0.5),
         thickness: 1,
         space: 1,
       ),
@@ -135,9 +138,7 @@ class PoploliApp extends StatelessWidget {
         backgroundColor: AppColors.seed,
         foregroundColor: Colors.white,
         elevation: 2,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
     );
   }

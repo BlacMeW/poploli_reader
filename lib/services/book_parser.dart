@@ -95,7 +95,8 @@ class BookParser {
   static Future<ParsedBook> _parseEpub(String path) async {
     // EPUB is a zip; use dart:io Process with unzip if available, otherwise
     // do a minimal in-Dart zip reader for stored/deflated entries.
-    final entries = await _readZipEntries(path);
+    final zip = await _readZipEntries(path);
+    final entries = zip.text;
 
     // 1. Find container.xml -> OPF path
     final container = entries['META-INF/container.xml'];
@@ -120,9 +121,11 @@ class BookParser {
     final author = _extractCreator(opfXml);
     final spineIds = _extractSpine(opfXml);
     final manifest = _extractManifest(opfXml);
+    final imageManifest = _extractImageManifest(opfXml);
 
     // 3. Read each spine item as XHTML chapter.
     final chapters = <BookChapter>[];
+    final bookImages = <String, List<int>>{};
     for (final entry in spineIds.entries) {
       final href = manifest[entry.value];
       if (href == null) continue;
@@ -132,7 +135,13 @@ class BookParser {
           lowerHref.endsWith('.jpeg') ||
           lowerHref.endsWith('.png') ||
           lowerHref.endsWith('.gif') ||
-          lowerHref.endsWith('.svg')) {
+          lowerHref.endsWith('.svg') ||
+          lowerHref.endsWith('.webp') ||
+          lowerHref.endsWith('.bmp') ||
+          lowerHref.endsWith('.avif') ||
+          lowerHref.endsWith('.jpe') ||
+          lowerHref.endsWith('.tif') ||
+          lowerHref.endsWith('.tiff')) {
         continue;
       }
       final decoded = _decodeUri(href);
@@ -140,7 +149,21 @@ class BookParser {
       // Some EPUBs keep the raw percent-encoded name inside the zip.
       content ??= entries[_normalizePath(opfDir + href)];
       if (content == null) continue;
-      final paragraphs = _htmlToParagraphs(content);
+      final paragraphs = <String>[];
+      final imageEntries = <int, String>{};
+      if (content.toLowerCase().contains('<img')) {
+        _htmlToParagraphsWithImages(
+          content,
+          paragraphs,
+          imageEntries,
+          opfDir,
+          imageManifest,
+          zip.binary,
+          bookImages,
+        );
+      } else {
+        paragraphs.addAll(_htmlToParagraphs(content));
+      }
       if (paragraphs.isEmpty) continue;
       chapters.add(
         BookChapter(
@@ -150,6 +173,7 @@ class BookParser {
               _extractTag(content, 'title') ??
               'Chapter ${chapters.length + 1}',
           paragraphs: paragraphs,
+          imageEntries: imageEntries,
         ),
       );
     }
@@ -158,7 +182,12 @@ class BookParser {
       throw const BookParseException('No readable chapters found in EPUB');
     }
 
-    return ParsedBook(title: title, author: author, chapters: chapters);
+    return ParsedBook(
+      title: title,
+      author: author,
+      chapters: chapters,
+      imageBytes: bookImages,
+    );
   }
 
   static String _fallbackTitle(String opfPath) {
@@ -188,24 +217,46 @@ class BookParser {
     return parts.join('/');
   }
 
-  /// Reads a zip archive and returns a map of entry-name -> decoded string.
+  /// Reads a zip archive and splits entries into decoded text and raw binary.
   ///
-  /// Uses the `archive` package instead of a hand-rolled ZIP reader so that
-  /// real-world EPUBs (Zip64, data descriptors / streaming flag, etc.)
-  /// produced by tools like Calibre and Adobe Digital Editions work too.
-  static Future<Map<String, String>> _readZipEntries(String path) async {
+  /// Text entries (everything except known image extensions) are utf8-decoded;
+  /// image bytes are kept as-is so the reader can render them inline.
+  static Future<({Map<String, String> text, Map<String, List<int>> binary})>
+  _readZipEntries(String path) async {
     final bytes = await File(path).readAsBytes();
-    final result = <String, String>{};
+    final text = <String, String>{};
+    final binary = <String, List<int>>{};
     for (final entry in ZipDecoder().decodeBytes(bytes)) {
       if (!entry.isFile) continue;
+      if (_isImageEntry(entry.name)) {
+        binary[entry.name] = entry.content as List<int>;
+        continue;
+      }
       try {
-        result[entry.name] =
-            utf8.decode(entry.content as List<int>, allowMalformed: true);
+        text[entry.name] = utf8.decode(
+          entry.content as List<int>,
+          allowMalformed: true,
+        );
       } catch (_) {
         // skip undecodable entry
       }
     }
-    return result;
+    return (text: text, binary: binary);
+  }
+
+  static bool _isImageEntry(String name) {
+    final lower = name.toLowerCase();
+    return lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.bmp') ||
+        lower.endsWith('.svg') ||
+        lower.endsWith('.avif') ||
+        lower.endsWith('.jpe') ||
+        lower.endsWith('.tif') ||
+        lower.endsWith('.tiff');
   }
 }
 
@@ -270,6 +321,32 @@ Map<String, String> _extractManifest(String opfXml) {
         type.startsWith('video/')) {
       continue;
     }
+    manifest[id] = _unescapeXml(href);
+  }
+  return manifest;
+}
+
+/// Extracts manifest image items: id -> href (entity-unescaped, ready for
+/// direct zip lookups after URI decoding).
+Map<String, String> _extractImageManifest(String opfXml) {
+  final manifest = <String, String>{};
+  final tagRe = RegExp('<item\\b[^>]*>', caseSensitive: false);
+  final idRe = RegExp('id\\s*=\\s*["\']([^"\']+)["\']', caseSensitive: false);
+  final hrefRe = RegExp(
+    'href\\s*=\\s*["\']([^"\']+)["\']',
+    caseSensitive: false,
+  );
+  final typeRe = RegExp(
+    'media-type\\s*=\\s*["\']([^"\']+)["\']',
+    caseSensitive: false,
+  );
+  for (final m in tagRe.allMatches(opfXml)) {
+    final tag = m.group(0)!;
+    final id = idRe.firstMatch(tag)?.group(1);
+    final href = hrefRe.firstMatch(tag)?.group(1);
+    if (id == null || href == null) continue;
+    final type = typeRe.firstMatch(tag)?.group(1)?.toLowerCase() ?? '';
+    if (!type.startsWith('image/')) continue;
     manifest[id] = _unescapeXml(href);
   }
   return manifest;
@@ -365,6 +442,133 @@ List<String> _htmlToParagraphs(String html) {
       .map((e) => e.trim())
       .where((e) => e.isNotEmpty)
       .toList();
+}
+
+/// Token walker matching opening/closing block tags and <img> tags.
+final RegExp _paraTokenRe = RegExp(
+  r'<(p|div|h[1-6]|li|blockquote|section|article)\b[^>]*>'
+  r'|</(p|div|h[1-6]|li|blockquote|section|article)\s*>'
+  r'|<img\b[^>]*/?>',
+  caseSensitive: false,
+);
+
+/// Converts [html] to paragraph text, appending to [out]. When [imageEntries]
+/// is non-null, every `<img>` tag whose bytes resolve closes the current
+/// paragraph, appends an empty-string slot to [out], and records
+/// [imageEntries][slotIndex] -> zip entry name. Resolved bytes are
+/// accumulated into [bookImages] keyed by entry name.
+void _htmlToParagraphsWithImages(
+  String html,
+  List<String> out,
+  Map<int, String>? imageEntries,
+  String opfDir,
+  Map<String, String> imageManifest,
+  Map<String, List<int>> binary,
+  Map<String, List<int>> bookImages,
+) {
+  var text = html
+      .replaceAll(RegExp('<!--[\\s\\S]*?-->'), '')
+      .replaceAll(
+        RegExp(
+          '<script[\\s\\S]*?</script>',
+          caseSensitive: false,
+          dotAll: true,
+        ),
+        '',
+      )
+      .replaceAll(
+        RegExp('<style[\\s\\S]*?</style>', caseSensitive: false, dotAll: true),
+        '',
+      );
+
+  final buf = StringBuffer();
+
+  void flush() {
+    final raw = buf.toString();
+    buf.clear();
+    final plain = _stripTags(raw).replaceAll('\u00a0', ' ').trim();
+    if (plain.isEmpty) return;
+    out.add(plain);
+  }
+
+  int pos = 0;
+  for (final m in _paraTokenRe.allMatches(text)) {
+    if (m.start > pos) buf.write(text.substring(pos, m.start));
+    pos = m.end;
+    final openTag = m.group(1);
+    final closeTag = m.group(2);
+    if (openTag != null) {
+      // New block starts: flush whatever text preceded it.
+      flush();
+    } else if (closeTag != null) {
+      flush();
+    } else if (imageEntries != null) {
+      // <img ...>: close current paragraph, then emit the image slot.
+      flush();
+      final entry = _resolveImageEntry(
+        m.group(0)!,
+        opfDir,
+        imageManifest,
+        binary,
+      );
+      if (entry != null) {
+        imageEntries[out.length] = entry;
+        bookImages.putIfAbsent(entry, () => binary[entry]!);
+        out.add('');
+      }
+    }
+  }
+  if (pos < text.length) buf.write(text.substring(pos));
+  flush();
+}
+
+/// Resolves an `<img>` tag to a zip entry name holding the image bytes.
+String? _resolveImageEntry(
+  String imgTag,
+  String opfDir,
+  Map<String, String> imageManifest,
+  Map<String, List<int>> binary,
+) {
+  final srcMatch =
+      RegExp('src\\s*=\\s*"([^"]*)"').firstMatch(imgTag) ??
+      RegExp("src\\s*=\\s*'([^']*)'").firstMatch(imgTag);
+  if (srcMatch == null) return null;
+  final href = srcMatch.group(1)!;
+  // XML-escape first (e.g. `&amp;`), then percent-decode: EPUB img src
+  // values are entity-escaped inside XHTML, so `a&amp;b.png` must be
+  // unescaped before it can match a zip entry named `a&b.png`.
+  final decoded = BookParser._decodeUri(_unescapeXml(href));
+  final candidates = <String>[
+    BookParser._normalizePath(opfDir + decoded),
+    BookParser._normalizePath(decoded),
+    decoded,
+    BookParser._normalizePath(opfDir + href),
+    href,
+  ];
+  for (final c in candidates) {
+    if (binary.containsKey(c)) return c;
+  }
+  // Fall back to manifest image hrefs with a matching basename. Manifest
+  // hrefs are relative to the OPF directory, so try both prefixed and
+  // root-relative zip names, and both decoded and raw forms.
+  final base = decoded.split('/').last.toLowerCase();
+  for (final href2 in imageManifest.values) {
+    final d2 = BookParser._decodeUri(href2);
+    if (d2.split('/').last.toLowerCase() != base &&
+        href2.split('/').last.toLowerCase() != base) {
+      continue;
+    }
+    for (final h in {d2, href2}) {
+      for (final n in {
+        BookParser._normalizePath(opfDir + h),
+        BookParser._normalizePath(h),
+        h,
+      }) {
+        if (binary.containsKey(n)) return n;
+      }
+    }
+  }
+  return null;
 }
 
 String _stripTags(String html) {

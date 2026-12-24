@@ -135,8 +135,11 @@ void main() {
       final chapterBytes = utf8.encode(ch);
       final bytes = _writeZip(<_ZipEntry>[
         _ZipEntry('mimetype', 'application/epub+zip'),
-        _ZipEntry('META-INF/container.xml', '''<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'''),
+        _ZipEntry(
+          'META-INF/container.xml',
+          '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>''',
+        ),
         _ZipEntry('OEBPS/content.opf', opf),
         _ZipEntry.raw('OEBPS/chapter%20one.xhtml', chapterBytes),
       ]);
@@ -234,6 +237,92 @@ void main() {
       final book = await BookParser.parse(path);
       expect(book.chapters, hasLength(1));
       expect(book.chapters.first.paragraphs, contains('Text only.'));
+    });
+
+    test('renders inline images from binary zip entries', () async {
+      final pngBytes = <int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x01, 0x02, 0x03,
+      ];
+      const container = '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>''';
+      final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="cover" href="Images/cover.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>''';
+      final ch =
+          '<?xml version="1.0"?><html><body><h1>With Image</h1>'
+          '<p>Before.</p><p><img src="Images/cover.png" alt="cover"/></p>'
+          '<p>After.</p></body></html>';
+      final bytes = _writeZip(<_ZipEntry>[
+        _ZipEntry('mimetype', 'application/epub+zip'),
+        _ZipEntry('META-INF/container.xml', container),
+        _ZipEntry('OEBPS/content.opf', opf),
+        _ZipEntry('OEBPS/chapter1.xhtml', ch),
+        _ZipEntry.raw('OEBPS/Images/cover.png', pngBytes),
+      ]);
+      final path = '${tmp.path}/with-image.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      final chapter = book.chapters.first;
+      expect(chapter.paragraphs, contains('Before.'));
+      expect(chapter.paragraphs, contains('After.'));
+      // Image slot exists and maps to the binary entry.
+      expect(chapter.imageEntries, hasLength(1));
+      final slot = chapter.imageEntries.entries.single;
+      expect(slot.value, 'OEBPS/Images/cover.png');
+      expect(chapter.paragraphs[slot.key], '');
+      expect(book.imageBytes[slot.value], pngBytes);
+    });
+
+    test('resolves image hrefs with escaped ampersands via basename', () async {
+      final pngBytes = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+      const container = '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>''';
+      final opf = '''<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="pic" href="Images/a&amp;b.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>''';
+      final ch =
+          '<?xml version="1.0"?><html><body>'
+          '<p><img src="images/a&amp;b.png" alt="pic"/></p>'
+          '<p>Text.</p></body></html>';
+      final bytes = _writeZip(<_ZipEntry>[
+        _ZipEntry('mimetype', 'application/epub+zip'),
+        _ZipEntry('META-INF/container.xml', container),
+        _ZipEntry('OEBPS/content.opf', opf),
+        _ZipEntry('OEBPS/chapter1.xhtml', ch),
+        _ZipEntry.raw('OEBPS/Images/a&b.png', pngBytes),
+      ]);
+      final path = '${tmp.path}/amp-image.epub';
+      File(path).writeAsBytesSync(bytes);
+
+      final book = await BookParser.parse(path);
+      final chapter = book.chapters.first;
+      expect(chapter.imageEntries, hasLength(1));
+      expect(chapter.imageEntries.values.single, 'OEBPS/Images/a&b.png');
+      expect(book.imageBytes['OEBPS/Images/a&b.png'], pngBytes);
     });
 
     test('throws for a non-zip file with .epub extension', () async {
@@ -477,9 +566,7 @@ List<int> _writeZip(List<_ZipEntry> entries, {bool deflate = false}) {
     final e = entries[i];
     final nameBytes = utf8.encode(e.name);
     final crc = _crc32(e.bytes);
-    final dataLen = deflate
-        ? io.zlib.encode(e.bytes).length
-        : e.bytes.length;
+    final dataLen = deflate ? io.zlib.encode(e.bytes).length : e.bytes.length;
     final method = deflate ? 8 : 0;
 
     central.addAll([0x50, 0x4b, 0x01, 0x02]); // signature

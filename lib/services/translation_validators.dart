@@ -20,7 +20,9 @@ enum Issue {
   paragraphSplit('Split into more than one paragraph'),
   tooShort('Much shorter than the source (truncated?)'),
   termInconsistency('Term translated inconsistently across paragraphs'),
-  foreignScript('Has words in another script or an emoji (Bengali, Malayalam, Arabic, 🖼…)');
+  foreignScript(
+    'Has words in another script or an emoji (Bengali, Malayalam, Arabic, 🖼…)',
+  );
 
   const Issue(this.label);
   final String label;
@@ -71,8 +73,12 @@ final _address = RegExp(
 String _baseLang(String lang) => lang.toLowerCase().split(RegExp('[-_]')).first;
 
 /// Letters only, with glossary placeholders and addresses removed.
-String _letters(String s) =>
-    s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' ').split('').where(_letter.hasMatch).join();
+String _letters(String s) => s
+    .replaceAll(glossaryTokenRe, '')
+    .replaceAll(_address, ' ')
+    .split('')
+    .where(_letter.hasMatch)
+    .join();
 
 /// The output is still (mostly) the source language.
 bool isUntranslated(String source, String output, String targetLang) {
@@ -137,22 +143,37 @@ final _otherScripts = <String, RegExp>{
 
 /// Emoji and pictographs: models sometimes drop one in for an inline image
 /// or a name ("Mona Lisa 🖼").
-final _emoji = RegExp(r'[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}]', unicode: true);
+final _emoji = RegExp(
+  r'[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}]',
+  unicode: true,
+);
 
 /// Latin, common punctuation and symbols, or a combining mark: allowed in
 /// any translation.
-final _neutral = RegExp(r'[\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]', unicode: true);
+final _neutral = RegExp(
+  r'[\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]',
+  unicode: true,
+);
 
 String _scriptNameOf(String c) => _otherScripts.entries
-    .firstWhere((e) => e.value.hasMatch(c), orElse: () => MapEntry('Other', RegExp(''))).key;
+    .firstWhere(
+      (e) => e.value.hasMatch(c),
+      orElse: () => MapEntry('Other', RegExp('')),
+    )
+    .key;
 
 /// The first word in [output] written in a script that belongs to neither
 /// the target language, Latin (names kept in English), nor the source.
-(String, String)? foreignScriptRun(String source, String output, String targetLang) {
+(String, String)? foreignScriptRun(
+  String source,
+  String output,
+  String targetLang,
+) {
   final target = _scripts[_baseLang(targetLang)];
   if (target == null) return null;
   bool allowed(String c) =>
-      !_emoji.hasMatch(c) && (!_letter.hasMatch(c) || _neutral.hasMatch(c) || target.hasMatch(c));
+      !_emoji.hasMatch(c) &&
+      (!_letter.hasMatch(c) || _neutral.hasMatch(c) || target.hasMatch(c));
 
   String nameOf(String c) => _emoji.hasMatch(c) ? 'Emoji' : _scriptNameOf(c);
   final src = source.replaceAll(glossaryTokenRe, '');
@@ -201,7 +222,10 @@ int maxConsecutiveRepeat(String text) {
   return best;
 }
 
-final _sentenceEnd = RegExp(r'[.!?\n\u104B\u0964\u3002\uFF01\uFF1F]+', unicode: true);
+final _sentenceEnd = RegExp(
+  r'[.!?\n\u104B\u0964\u3002\uFF01\uFF1F]+',
+  unicode: true,
+);
 
 /// Highest number of times one sentence occurs.
 int maxSentenceRepeat(String text) {
@@ -215,8 +239,10 @@ int maxSentenceRepeat(String text) {
 }
 
 bool isRepetitive(String source, String output) {
-  final loops = maxConsecutiveRepeat(output) >= 3 && maxConsecutiveRepeat(source) < 3;
-  final repeats = maxSentenceRepeat(output) >= 3 && maxSentenceRepeat(source) < 3;
+  final loops =
+      maxConsecutiveRepeat(output) >= 3 && maxConsecutiveRepeat(source) < 3;
+  final repeats =
+      maxSentenceRepeat(output) >= 3 && maxSentenceRepeat(source) < 3;
   return loops || repeats;
 }
 
@@ -247,8 +273,9 @@ bool tokensMatch(String source, String output) {
 bool numbersMatch(String source, String output) {
   Map<String, int> counts(String s) {
     final m = <String, int>{};
-    for (final t in RegExp(r'\d+').allMatches(
-        s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' '))) {
+    for (final t in RegExp(
+      r'\d+',
+    ).allMatches(s.replaceAll(glossaryTokenRe, '').replaceAll(_address, ' '))) {
       m[t.group(0)!] = (m[t.group(0)!] ?? 0) + 1;
     }
     return m;
@@ -285,8 +312,11 @@ final _outSentenceEnd = RegExp(r'[.!?။।。！？]+');
 int _sentences(String text, RegExp end, int minWords) => text
     .replaceAll(glossaryTokenRe, 'X')
     .split(end)
-    .where((p) =>
-        p.trim().runes.length >= 4 && p.trim().split(RegExp(r'\s+')).length >= minWords)
+    .where(
+      (p) =>
+          p.trim().runes.length >= 4 &&
+          p.trim().split(RegExp(r'\s+')).length >= minWords,
+    )
     .length;
 
 /// A translation that left part of a long source out: models often translate
@@ -299,7 +329,9 @@ bool isTooShort(String source, String output, [String targetLang = '']) {
   final ratio = m / n;
   if (ratio < base / 2) return true;
   final ss = _sentences(source, _srcSentenceEnd, 3);
-  return ss >= 3 && _sentences(output, _outSentenceEnd, 1) * 2 <= ss && ratio < base * 0.8;
+  return ss >= 3 &&
+      _sentences(output, _outSentenceEnd, 1) * 2 <= ss &&
+      ratio < base * 0.8;
 }
 
 /// A translation whose sentence count has ballooned relative to the source:
@@ -346,7 +378,10 @@ List<Issue> validate({
 
 /// A run of words whose first word is capitalized: a proper-noun-like
 /// candidate term. Single lowercase words and pure numbers are dropped.
-final _capitalRun = RegExp(r"\b[A-Z][\p{L}\p{M}'-]*(?:\s+[\p{L}\p{M}'-]+){0,3}\b", unicode: true);
+final _capitalRun = RegExp(
+  r"\b[A-Z][\p{L}\p{M}'-]*(?:\s+[\p{L}\p{M}'-]+){0,3}\b",
+  unicode: true,
+);
 
 /// Paragraphs whose translation renders a source term inconsistently with
 /// the rest of the chapter.
@@ -369,11 +404,16 @@ Set<int> inconsistentTermParagraphs({
 
   for (final pair in pairs) {
     if (pair.output.trim().isEmpty) continue;
-    final clean = pair.source.replaceAll(glossaryTokenRe, ' ').replaceAll(_address, ' ');
+    final clean = pair.source
+        .replaceAll(glossaryTokenRe, ' ')
+        .replaceAll(_address, ' ');
     final terms = <String>{};
     for (final m in _capitalRun.allMatches(clean)) {
       final term = m[0]!.trim();
-      final words = term.split(RegExp(r'\s+')).where((w) => _letter.hasMatch(w)).length;
+      final words = term
+          .split(RegExp(r'\s+'))
+          .where((w) => _letter.hasMatch(w))
+          .length;
       if (words == 1 && term.length < 3) continue; // initials, lone short words
       if (int.tryParse(term) != null) continue; // pure numbers
       terms.add(term);

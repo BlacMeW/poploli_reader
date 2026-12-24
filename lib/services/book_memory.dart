@@ -216,7 +216,9 @@ String cleanNotesDraft(String reply, {int limit = notesLimit}) {
   final cleaned = <String>[];
   for (var line in lines) {
     line = line.trim();
-    while (line.startsWith('*') || line.startsWith('#') || line.startsWith('>')) {
+    while (line.startsWith('*') ||
+        line.startsWith('#') ||
+        line.startsWith('>')) {
       line = line.substring(1).trim();
     }
     if (line.isEmpty) {

@@ -19,9 +19,11 @@ class SettingsRepository {
   static const _kFontSize = 'poploli.reader.fontSize';
   static const _kLineHeight = 'poploli.reader.lineHeight';
   static const _kFontFamily = 'poploli.reader.fontFamily';
-  static const _kReadTheme = 'poploli.reader.theme'; // 'light' | 'dark' | 'sepia'
+  static const _kReadTheme =
+      'poploli.reader.theme'; // 'light' | 'dark' | 'sepia'
   static const _kMargins = 'poploli.reader.margins';
   static const _kPageView = 'poploli.reader.pageView'; // 'single' | 'double'
+  static const _kScrollMode = 'poploli.reader.scrollMode'; // 'paged' | 'scroll'
 
   /// 'off' | 'interleaved' | 'sideBySide' — bilingual reading modes.
   static const _kBilingualMode = 'poploli.reader.bilingualMode';
@@ -48,9 +50,7 @@ class SettingsRepository {
     if (raw == null) return [];
     try {
       final list = jsonDecode(raw) as List<dynamic>;
-      return list
-          .map((e) => Book.fromJson(e as Map<String, dynamic>))
-          .toList();
+      return list.map((e) => Book.fromJson(e as Map<String, dynamic>)).toList();
     } catch (_) {
       return [];
     }
@@ -175,7 +175,10 @@ class SettingsRepository {
   }
 
   Future<void> saveFlags(
-      String bookId, String chapterId, List<String> ids) async {
+    String bookId,
+    String chapterId,
+    List<String> ids,
+  ) async {
     final prefs = await _ensure();
     final key = '$_flagsPrefix$bookId.$chapterId';
     if (ids.isEmpty) {
@@ -250,6 +253,12 @@ class SettingsRepository {
   Future<void> savePageView(String value) async =>
       (await _ensure()).setString(_kPageView, value);
 
+  Future<String> loadScrollMode() async =>
+      (await _ensure()).getString(_kScrollMode) ?? 'paged';
+
+  Future<void> saveScrollMode(String value) async =>
+      (await _ensure()).setString(_kScrollMode, value);
+
   Future<double> loadMargins() async =>
       (await _ensure()).getDouble(_kMargins) ?? 20.0;
 
@@ -283,26 +292,29 @@ class SettingsRepository {
     String variant = '',
   }) async {
     final prefs = await _ensure();
-    final raw =
-        prefs.getString(cacheKey(bookId, chapterId, config, variant: variant));
+    final raw = prefs.getString(
+      cacheKey(bookId, chapterId, config, variant: variant),
+    );
     if (raw == null) return null;
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
-      return map.map((k, v) => MapEntry(
-            k,
-            TranslationResult(
-              paragraphId: k,
-              translation: (v as Map<String, dynamic>)['t'] as String,
-              note: v['n'] as String?,
-              sentences: [
-                for (final pair in v['s'] as List? ?? const [])
-                  (
-                    source: (pair as List)[0] as String,
-                    translation: pair[1] as String,
-                  ),
-              ],
-            ),
-          ));
+      return map.map(
+        (k, v) => MapEntry(
+          k,
+          TranslationResult(
+            paragraphId: k,
+            translation: (v as Map<String, dynamic>)['t'] as String,
+            note: v['n'] as String?,
+            sentences: [
+              for (final pair in v['s'] as List? ?? const [])
+                (
+                  source: (pair as List)[0] as String,
+                  translation: pair[1] as String,
+                ),
+            ],
+          ),
+        ),
+      );
     } catch (_) {
       return null;
     }
@@ -330,17 +342,16 @@ class SettingsRepository {
     String variant = '',
   }) async {
     final prefs = await _ensure();
-    final map = translations.map((k, v) => MapEntry(
-          k,
-          {
-            't': v.translation,
-            'n': v.note,
-            if (v.sentences.isNotEmpty)
-              's': [
-                for (final p in v.sentences) [p.source, p.translation],
-              ],
-          },
-        ));
+    final map = translations.map(
+      (k, v) => MapEntry(k, {
+        't': v.translation,
+        'n': v.note,
+        if (v.sentences.isNotEmpty)
+          's': [
+            for (final p in v.sentences) [p.source, p.translation],
+          ],
+      }),
+    );
     await prefs.setString(
       cacheKey(bookId, chapterId, config, variant: variant),
       jsonEncode(map),

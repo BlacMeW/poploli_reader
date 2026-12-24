@@ -62,7 +62,9 @@ List<GlossarySuggestion> glossarySuggestions({
 
   for (final pair in pairs) {
     if (pair.output.trim().isEmpty) continue;
-    final clean = pair.source.replaceAll(glossaryTokenRe, ' ').replaceAll(_address, ' ');
+    final clean = pair.source
+        .replaceAll(glossaryTokenRe, ' ')
+        .replaceAll(_address, ' ');
     final seen = <String>{};
     for (final m in _capitalRun.allMatches(clean)) {
       final term = m[0]!.trim();
