@@ -425,9 +425,14 @@ void main() {
           .position
           .maxScrollExtent;
 
-      // A full spread, before and after its translation arrives.
-      await tester.tap(find.text('Next'));
-      await tester.pumpAndSettle();
+      // A full untranslated spread, before and after its translation arrives.
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.text('Next'));
+        await tester.pumpAndSettle();
+        if (find.textContaining('Paragraph number').evaluate().length > 3) {
+          break;
+        }
+      }
       final texts = find.textContaining('Paragraph number').evaluate().length;
       expect(texts, greaterThan(3));
       expect(overflow(), 0);
@@ -437,16 +442,87 @@ void main() {
     });
   }
 
+  for (final size in [const Size(420, 640), const Size(800, 500)]) {
+    testWidgets('single page fits the window without vertical scroll ($size)', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.reset);
+      await open(tester);
+      await state.setPageView('single');
+      await tester.pumpAndSettle();
+
+      double singleOverflow() => tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byType(ListView),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position
+          .maxScrollExtent;
+
+      expect(singleOverflow(), 0);
+      await tester.tap(find.text('Next'));
+      await tester.pumpAndSettle();
+      expect(singleOverflow(), 0);
+    });
+  }
+
+  testWidgets('resizing the window reflows single page without vertical scroll', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 800);
+    addTearDown(tester.view.reset);
+    await open(tester);
+    await state.setPageView('single');
+    await tester.pumpAndSettle();
+
+    final initialLabel = tester.widget<Text>(find.textContaining('· p ')).data!;
+    final initialTotal = int.parse(
+      RegExp(r'p \d+/(\d+)$').firstMatch(initialLabel)!.group(1)!,
+    );
+
+    // Shrink the window height: more pages, still zero vertical scroll.
+    tester.view.physicalSize = const Size(500, 420);
+    await tester.pumpAndSettle();
+
+    final resizedLabel = tester.widget<Text>(find.textContaining('· p ')).data!;
+    final resizedTotal = int.parse(
+      RegExp(r'p \d+/(\d+)$').firstMatch(resizedLabel)!.group(1)!,
+    );
+    expect(resizedTotal, greaterThan(initialTotal));
+
+    final maxScroll = tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(ListView),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position
+        .maxScrollExtent;
+    expect(maxScroll, 0);
+  });
+
   testWidgets('changing the layout keeps the place in the chapter', (
     tester,
   ) async {
     await open(tester);
     await tester.tap(find.text('Next'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Paragraph number 12 '), findsWidgets);
+    final onPageTwo = RegExp(r'Paragraph number \d+').firstMatch(
+      tester.widget<SelectableText>(find.byType(SelectableText).first).data!,
+    )!.group(0)!;
     await state.setPageView('double');
     await tester.pumpAndSettle();
-    expect(find.textContaining('Paragraph number 10 '), findsWidgets);
+    expect(find.textContaining(onPageTwo), findsWidgets);
     await state.setPageView('single');
     await tester.pumpAndSettle();
     expect(state.pageView, 'single');
@@ -494,7 +570,8 @@ void main() {
     await clear('Cancel');
     expect(state.chapterTranslations.length, greaterThan(1));
     await clear('This page');
-    expect(state.chapterTranslations.keys, ['p-19']);
+    expect(state.chapterTranslations.containsKey('p-0'), isFalse);
+    expect(state.chapterTranslations.containsKey('p-19'), isTrue);
     await clear('Whole book');
     expect(state.chapterTranslations, isEmpty);
     await state.loadChapterTranslations(state.parsedBook!, 0);

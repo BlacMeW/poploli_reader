@@ -76,4 +76,44 @@ void main() {
         for (var i = 0; i < text[p].length; i++) (p, i),
     ]);
   });
+
+  group('paginatePages (single-page)', () {
+    List<List<PageSlice>> singlePages(
+      List<List<double>> paragraphs, {
+      double pageHeight = 100,
+    }) =>
+        paginatePages(
+          {for (var i = 0; i < paragraphs.length; i++) i: paragraphs[i].length},
+          heightOf: (p, from, to) =>
+              paragraphs[p].sublist(from, to).fold(0, (a, b) => a + b),
+          pageHeight: pageHeight,
+        );
+
+    test('packs paragraphs up to pageHeight and moves overflow to next page', () {
+      expect(singlePages([[60], [40], [50], [60]]), [
+        [slice(0), slice(1)],
+        [slice(2)],
+        [slice(3)],
+      ]);
+    });
+
+    test('splits a paragraph at sentence boundaries across pages', () {
+      expect(singlePages([[60], [30, 30, 30]]), [
+        [slice(0), slice(1, 0, 1)],
+        [slice(1, 1)],
+      ]);
+    });
+
+    test('reflows into fewer or more pages when pageHeight changes', () {
+      final paras = [
+        [40.0],
+        [40.0],
+        [40.0],
+        [40.0],
+      ];
+      expect(singlePages(paras, pageHeight: 80).length, 2);
+      expect(singlePages(paras, pageHeight: 160).length, 1);
+      expect(singlePages(paras, pageHeight: 40).length, 4);
+    });
+  });
 }

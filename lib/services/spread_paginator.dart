@@ -5,6 +5,20 @@ typedef PageSlice = ({int paragraph, int from, int? to});
 /// Height of the sentences [from] to [to] of a paragraph in a page column.
 typedef SliceHeight = double Function(int paragraph, int from, int to);
 
+/// Fills the pages of a single-page view: paragraphs are packed sequentially
+/// up to [pageHeight], splitting across pages at sentence boundaries when a
+/// paragraph does not fit.
+List<List<PageSlice>> paginatePages(
+  Map<int, int> sentenceCounts, {
+  required SliceHeight heightOf,
+  required double pageHeight,
+}) {
+  final all = [
+    for (final e in sentenceCounts.entries) (e.key, 0, e.value, e.value),
+  ];
+  return _fill(all, heightOf, pageHeight);
+}
+
 /// Fills the pages of a two-page spread view: the left page first, then the
 /// right one, then the next spread, as in a printed book. A paragraph that
 /// does not fit continues on the next page at a sentence.
