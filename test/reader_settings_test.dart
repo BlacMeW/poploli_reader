@@ -73,40 +73,39 @@ void main() {
     state = AppState(
       repo: SettingsRepository(),
       llm: LlmClient(
-        httpClient: MockClient(
-          (request) async {
-            final messages =
-                ((jsonDecode(request.body) as Map)['messages'] as List);
-            final content =
-                messages.firstWhere((m) => m['role'] == 'user')['content']
-                    as String;
-            // The style rules travel in the system message; record both so
-            // style assertions can check the full request.
-            final system =
-                messages.firstWhere((m) => m['role'] == 'system')['content']
-                    as String;
-            prompts.add('$system\n$content');
-            // The prompt embeds a consistency-context block that may quote
-            // digits from earlier paragraphs; only parse the actual
-            // paragraph text inside the <p id="..."> tag.
-            final para =
-                RegExp(r'<p id="p-\d+">([^<]*)</p>')
-                    .firstMatch(content)
-                    ?.group(1) ??
-                '';
-            final m = RegExp(r'Paragraph number (\d+)').firstMatch(para);
-            final String translation;
-            if (para.contains('It goes on and on')) {
-              // Sentence-by-sentence translation sends each sentence
-              // separately; the second reply must not repeat the paragraph
-              // number or the joined output fails number validation.
-              translation = 'Cela continue encore et encore.';
-            } else if (m != null) {
-              translation = 'Le paragraphe numéro ${m.group(1)} est ici.';
-            } else {
-              translation = 'Une phrase traduite.';
-            }
-            return http.Response(
+        httpClient: MockClient((request) async {
+          final messages =
+              ((jsonDecode(request.body) as Map)['messages'] as List);
+          final content =
+              messages.firstWhere((m) => m['role'] == 'user')['content']
+                  as String;
+          // The style rules travel in the system message; record both so
+          // style assertions can check the full request.
+          final system =
+              messages.firstWhere((m) => m['role'] == 'system')['content']
+                  as String;
+          prompts.add('$system\n$content');
+          // The prompt embeds a consistency-context block that may quote
+          // digits from earlier paragraphs; only parse the actual
+          // paragraph text inside the <p id="..."> tag.
+          final para =
+              RegExp(r'<p id="p-\d+">([^<]*)</p>')
+                  .firstMatch(content)
+                  ?.group(1) ??
+              '';
+          final m = RegExp(r'Paragraph number (\d+)').firstMatch(para);
+          final String translation;
+          if (para.contains('It goes on and on')) {
+            // Sentence-by-sentence translation sends each sentence
+            // separately; the second reply must not repeat the paragraph
+            // number or the joined output fails number validation.
+            translation = 'Cela continue encore et encore.';
+          } else if (m != null) {
+            translation = 'Le paragraphe numéro ${m.group(1)} est ici.';
+          } else {
+            translation = 'Une phrase traduite.';
+          }
+          return http.Response(
             jsonEncode({
               'choices': [
                 {
@@ -124,15 +123,17 @@ void main() {
             }),
             200,
           );
-          },
-        ),
+        }),
       ),
     );
     final file = File('${dir.path}/books/b.txt')
       ..createSync(recursive: true)
-      ..writeAsStringSync([
-        for (var i = 0; i < 20; i++) 'Paragraph number $i is here. It goes on and on.',
-      ].join('\n\n'));
+      ..writeAsStringSync(
+        [
+          for (var i = 0; i < 20; i++)
+            'Paragraph number $i is here. It goes on and on.',
+        ].join('\n\n'),
+      );
     final book = Book(
       id: 'settings-${bookNumber++}',
       title: 'B',
@@ -183,9 +184,10 @@ void main() {
       }
     }
 
-    for (final e in find
-        .descendant(of: within, matching: find.byType(RichText))
-        .evaluate()) {
+    for (final e
+        in find
+            .descendant(of: within, matching: find.byType(RichText))
+            .evaluate()) {
       final text = (e.widget as RichText).text;
       // Icons are glyphs of an icon font.
       if (text.style?.fontFamily?.contains('Icons') ?? false) continue;
@@ -194,9 +196,10 @@ void main() {
       if (button != null && !button.enabled) continue;
       check(text, null);
     }
-    for (final e in find
-        .descendant(of: within, matching: find.byType(EditableText))
-        .evaluate()) {
+    for (final e
+        in find
+            .descendant(of: within, matching: find.byType(EditableText))
+            .evaluate()) {
       final editable = e.widget as EditableText;
       check(
         TextSpan(text: editable.controller.text, style: editable.style),
@@ -214,9 +217,8 @@ void main() {
         await state.setBilingualMode(view);
         await tester.pumpAndSettle();
         final page = find.byType(Scaffold);
-        final background = Theme.of(
-          tester.element(find.byType(AppBar)),
-        ).scaffoldBackgroundColor;
+        final background = Theme.of(tester.element(find.byType(AppBar)))
+            .scaffoldBackgroundColor;
         expect(background.computeLuminance() > 0.5, mode != 'dark');
         expectReadable(tester, page, background);
       });
@@ -229,7 +231,9 @@ void main() {
       await tester.tap(find.byTooltip('Reader settings'));
       await tester.pumpAndSettle();
       // Chosen in the open sheet, which has to follow.
-      await tester.tap(find.text('${mode[0].toUpperCase()}${mode.substring(1)}'));
+      await tester.tap(
+        find.text('${mode[0].toUpperCase()}${mode.substring(1)}'),
+      );
       await tester.pumpAndSettle();
       expect(state.readTheme, mode);
       final sheet = find.byType(BottomSheet);
@@ -270,9 +274,8 @@ void main() {
     tester,
   ) async {
     await open(tester);
-    TextStyle style() => tester
-        .widget<SelectableText>(find.byType(SelectableText).first)
-        .style!;
+    TextStyle style() =>
+        tester.widget<SelectableText>(find.byType(SelectableText).first).style!;
     final serif = style().fontFamily;
     await state.setFontFamily('sans');
     await state.setFontSize(26);
@@ -282,8 +285,16 @@ void main() {
     expect(style().fontFamily, isNot(serif));
     expect(style().fontSize, 26);
     expect(style().height, 2);
-    expect(tester.widget<ListView>(find.byType(ListView)).padding!
-        .resolve(TextDirection.ltr).left, 48);
+    expect(
+      tester
+          .widget<SingleChildScrollView>(
+            find.byType(SingleChildScrollView).first,
+          )
+          .padding!
+          .resolve(TextDirection.ltr)
+          .left,
+      48,
+    );
   });
 
   testWidgets('changing the language swaps the open chapter', (tester) async {
@@ -379,7 +390,10 @@ void main() {
       for (final e in find.byType(SelectableText).evaluate()) {
         final text = (e.widget as SelectableText).data!;
         if (text == 'Une phrase traduite.') continue;
-        if (RegExp(r'^Le paragraphe num\u00e9ro \d+ est ici\.$').hasMatch(text)) continue;
+        if (RegExp(r'^Le paragraphe num\u00e9ro \d+ est ici\.$')
+            .hasMatch(text)) {
+          continue;
+        }
         if (text == 'Cela continue encore et encore.') continue;
         final at = tester.getTopLeft(find.byWidget(e.widget));
         final side = at.dx < middle ? 0 : 1;
@@ -457,7 +471,7 @@ void main() {
           .state<ScrollableState>(
             find
                 .descendant(
-                  of: find.byType(ListView),
+                  of: find.byType(SingleChildScrollView),
                   matching: find.byType(Scrollable),
                 )
                 .first,
@@ -472,44 +486,49 @@ void main() {
     });
   }
 
-  testWidgets('resizing the window reflows single page without vertical scroll', (
-    tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(900, 800);
-    addTearDown(tester.view.reset);
-    await open(tester);
-    await state.setPageView('single');
-    await tester.pumpAndSettle();
+  testWidgets(
+    'resizing the window reflows single page without vertical scroll',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(900, 800);
+      addTearDown(tester.view.reset);
+      await open(tester);
+      await state.setPageView('single');
+      await tester.pumpAndSettle();
 
-    final initialLabel = tester.widget<Text>(find.textContaining('· p ')).data!;
-    final initialTotal = int.parse(
-      RegExp(r'p \d+/(\d+)$').firstMatch(initialLabel)!.group(1)!,
-    );
+      final initialLabel = tester
+          .widget<Text>(find.textContaining('· p '))
+          .data!;
+      final initialTotal = int.parse(
+        RegExp(r'p \d+/(\d+)$').firstMatch(initialLabel)!.group(1)!,
+      );
 
-    // Shrink the window height: more pages, still zero vertical scroll.
-    tester.view.physicalSize = const Size(500, 420);
-    await tester.pumpAndSettle();
+      // Shrink the window height: more pages, still zero vertical scroll.
+      tester.view.physicalSize = const Size(500, 420);
+      await tester.pumpAndSettle();
 
-    final resizedLabel = tester.widget<Text>(find.textContaining('· p ')).data!;
-    final resizedTotal = int.parse(
-      RegExp(r'p \d+/(\d+)$').firstMatch(resizedLabel)!.group(1)!,
-    );
-    expect(resizedTotal, greaterThan(initialTotal));
+      final resizedLabel = tester
+          .widget<Text>(find.textContaining('· p '))
+          .data!;
+      final resizedTotal = int.parse(
+        RegExp(r'p \d+/(\d+)$').firstMatch(resizedLabel)!.group(1)!,
+      );
+      expect(resizedTotal, greaterThan(initialTotal));
 
-    final maxScroll = tester
-        .state<ScrollableState>(
-          find
-              .descendant(
-                of: find.byType(ListView),
-                matching: find.byType(Scrollable),
-              )
-              .first,
-        )
-        .position
-        .maxScrollExtent;
-    expect(maxScroll, 0);
-  });
+      final maxScroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byType(SingleChildScrollView),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position
+          .maxScrollExtent;
+      expect(maxScroll, 0);
+    },
+  );
 
   testWidgets('changing the layout keeps the place in the chapter', (
     tester,
@@ -517,9 +536,13 @@ void main() {
     await open(tester);
     await tester.tap(find.text('Next'));
     await tester.pumpAndSettle();
-    final onPageTwo = RegExp(r'Paragraph number \d+').firstMatch(
-      tester.widget<SelectableText>(find.byType(SelectableText).first).data!,
-    )!.group(0)!;
+    final onPageTwo = RegExp(r'Paragraph number \d+')
+        .firstMatch(
+          tester
+              .widget<SelectableText>(find.byType(SelectableText).first)
+              .data!,
+        )!
+        .group(0)!;
     await state.setPageView('double');
     await tester.pumpAndSettle();
     expect(find.textContaining(onPageTwo), findsWidgets);
