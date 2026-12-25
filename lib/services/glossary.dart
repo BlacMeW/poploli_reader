@@ -84,8 +84,9 @@ class MaskedText {
   MaskedText(this.text, this.used, this.terms);
 }
 
-/// The `{gN}` token a validated translation may contain.
-final glossaryTokenRe = RegExp(r'\{g(\d+)\}');
+/// The `\x00gN\x00` token a validated translation may contain.
+/// Null-byte delimited so it cannot collide with literal `{gN}` in source text.
+final glossaryTokenRe = RegExp(r'\x00g(\d+)\x00');
 
 class Glossary {
   final List<GlossaryEntry> entries;
@@ -102,9 +103,10 @@ class Glossary {
     return act;
   }
 
-  /// Replace every hit with `{gN}`, returning the masked text + hit list.
-  /// Terms are numbered by first appearance so `{g0}`, `{g1}`, ... map to
-  /// the order they appear.
+  /// Replace every hit with `\x00gN\x00`, returning the masked text + hit list.
+  /// Terms are numbered by first appearance so `\x00g0\x00`, `\x00g1\x00`, ...
+  /// map to the order they appear. Null-byte delimiters prevent collisions
+  /// with literal `{gN}` text that may appear in the source.
   MaskedText mask(String text) {
     final act = _active();
     final byTarget = <String, int>{}; // target -> token index
@@ -120,7 +122,7 @@ class Glossary {
         replaced = true;
         final idx = byTarget.putIfAbsent(e.target, () => tokens.length);
         if (idx == tokens.length) tokens.add(e.target);
-        return '{g$idx}';
+        return '\x00g$idx\x00';
       });
       if (replaced) used.add(e.source);
     }

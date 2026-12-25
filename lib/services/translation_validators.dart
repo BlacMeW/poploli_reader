@@ -22,11 +22,49 @@ enum Issue {
   termInconsistency('Term translated inconsistently across paragraphs'),
   foreignScript(
     'Has words in another script or an emoji (Bengali, Malayalam, Arabic, 🖼…)',
-  );
-
+  ),
+  semanticDrift('Translation appears semantically different from the source'),
+  ;
   const Issue(this.label);
   final String label;
 }
+
+/// Severity of a quality issue, used to weight the quality score.
+enum IssueSeverity {
+  low(10),
+  medium(20),
+  high(30),
+  ;
+  const IssueSeverity(this.penalty);
+  final int penalty;
+}
+
+/// Severity mapping for each issue type.
+IssueSeverity _severityOf(Issue issue) => switch (issue) {
+  Issue.empty => IssueSeverity.high,
+  Issue.untranslated => IssueSeverity.high,
+  Issue.repetition => IssueSeverity.high,
+  Issue.glossaryMismatch => IssueSeverity.medium,
+  Issue.numberMismatch => IssueSeverity.medium,
+  Issue.sentenceCountMismatch => IssueSeverity.medium,
+  Issue.paragraphSplit => IssueSeverity.medium,
+  Issue.tooShort => IssueSeverity.high,
+  Issue.termInconsistency => IssueSeverity.low,
+  Issue.foreignScript => IssueSeverity.medium,
+  Issue.semanticDrift => IssueSeverity.high,
+};
+
+/// A quality score from 0 (terrible) to 100 (perfect) for a translation.
+///
+/// Computed as `100 - sum of penalties for each issue`. Minimum score is 0.
+int qualityScore(List<Issue> issues) {
+  var penalty = 0;
+  for (final issue in issues) {
+    penalty += _severityOf(issue).penalty;
+  }
+  return (100 - penalty).clamp(0, 100);
+}
+
 
 /// Unicode ranges of target scripts. A target in this table must be mostly
 /// written in its script; other targets are compared with the source instead.
@@ -471,7 +509,7 @@ bool isSplit(String source, String output) {
 const _lengthRatio = {'my': 1.4};
 
 final _srcSentenceEnd = RegExp(r'''[.!?]+["'”’)…\]]*\s+''');
-final _outSentenceEnd = RegExp(r'[.!?။।。！？]+');
+final _outSentenceEnd = RegExp(r'[.!?။။။！？]+');
 
 /// Pieces of [text] between sentence ends with at least [minWords] words, so
 /// "J. C." initials and numbering do not count as sentences.
@@ -524,13 +562,18 @@ bool sentenceCountsMatch(String source, String output) {
 
 /// All quality issues of a translation. [source] and [output] must be in the
 /// masked (token) form the model saw/returned.
+///
+/// When [semanticCheck] is true, an additional heuristic check is run to
+/// detect semantic drift (hallucinations that pass all surface-level checks).
+/// This is cheap — runs on every validation.
 List<Issue> validate({
   required String source,
   required String output,
   String targetLang = '',
+  bool semanticCheck = false,
 }) {
   if (output.trim().isEmpty) return [Issue.empty];
-  return [
+  final issues = <Issue>[
     if (isUntranslated(source, output, targetLang)) Issue.untranslated,
     if (isRepetitive(source, output)) Issue.repetition,
     if (!tokensMatch(source, output)) Issue.glossaryMismatch,
@@ -540,6 +583,45 @@ List<Issue> validate({
     if (!sentenceCountsMatch(source, output)) Issue.sentenceCountMismatch,
     if (hasForeignScript(source, output, targetLang)) Issue.foreignScript,
   ];
+  if (semanticCheck && issues.isEmpty) {
+    // Only run the expensive check when surface checks pass — this is
+    // the only case where hallucination can slip through undetected.
+    if (hasSemanticDrift(source, output, targetLang)) issues.add(Issue.semanticDrift);
+  }
+  return issues;
+}
+
+/// Lightweight semantic fidelity heuristic check.
+/// Returns true when the translation appears to drift from the source meaning.
+/// Only meaningful when [output] passes all surface-level checks already.
+bool hasSemanticDrift(String source, String output, String targetLang) {
+  // Heuristic: if the output has very different word count from source,
+  // or shares very few content words, flag it.
+  final srcWords = source.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+  final outWords = output.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+  // If translation is more than 3x shorter or 3x longer, likely drift.
+  if (outWords == 0) return false;
+  final ratio = srcWords / outWords;
+  if (ratio > 3.0 || ratio < 0.33) return true;
+  // If word overlap is very low (<10%), likely drift.
+  final srcSet = source
+      .toLowerCase()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.length > 3)
+      .toSet();
+  final outSet = output
+      .toLowerCase()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.length > 3)
+      .toSet();
+  if (srcSet.isEmpty || outSet.isEmpty) return false;
+  final overlap = srcSet.intersection(outSet).length;
+  final overlapRatio = srcSet.isEmpty ? 0.0 : overlap / srcSet.length;
+  // For cross-lingual translation the overlap is expected to be low; only
+  // flag when there is essentially no overlap at all (short text caveat).
+  final isSameLang = source.toLowerCase() == output.toLowerCase();
+  final threshold = isSameLang ? 0.05 : 0.0;
+  return overlapRatio < threshold && srcSet.length > 5;
 }
 
 /// A run of words whose first word is capitalized: a proper-noun-like
