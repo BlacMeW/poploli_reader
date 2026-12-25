@@ -96,6 +96,39 @@ List<GlossarySuggestion> glossarySuggestions({
     kept.add((source: e.key, count: e.value.count));
   }
 
+  // Also suggest terms that are translated inconsistently across paragraphs:
+  // same source term appears with different renderings in different outputs.
+  // This catches terms the model handles unevenly.
+  final termRenderings = <String, Set<String>>{};
+  for (final e in stats.entries) {
+    final renderings = <String>{};
+    for (final output in e.value.outputs) {
+      final outputLower = output.toLowerCase();
+      final termLower = e.key.toLowerCase();
+      // Check if term appears in output (verbatim or translated)
+      if (outputLower.contains(termLower)) {
+        // Find the actual rendering by extracting the matching substring
+        final idx = outputLower.indexOf(termLower);
+        if (idx >= 0) {
+          // Extract a window around the match to capture the rendering
+          final start = idx.clamp(0, output.length - 1);
+          final end = (idx + e.key.length).clamp(0, output.length);
+          renderings.add(output.substring(start, end).trim());
+        }
+      }
+    }
+    if (renderings.length > 1) {
+      // Term has multiple different renderings - suggest it
+      final existing = kept.indexWhere((s) => s.source == e.key);
+      if (existing >= 0) {
+        // Already in list, bump its count to prioritize
+        kept[existing] = (source: e.key, count: e.value.count + 1);
+      } else {
+        kept.add((source: e.key, count: e.value.count + 1));
+      }
+    }
+  }
+
   kept.sort((a, b) {
     final c = b.count.compareTo(a.count);
     if (c != 0) return c;

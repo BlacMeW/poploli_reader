@@ -512,6 +512,15 @@ class AppState extends ChangeNotifier {
   /// unlimited — this counter only caps the *automatic* retry.
   final Map<String, int> _autoRetries = <String, int>{};
 
+  /// Manual retry count per paragraph. Caps at [kMaxManualRetries] so a
+  /// paragraph that keeps failing cannot be retried forever.
+  final Map<String, int> _manualRetries = <String, int>{};
+  static const int kMaxManualRetries = 3;
+
+  /// Quality score per paragraph (0-100). Computed from validation issues.
+  final Map<String, int> _qualityScores = <String, int>{};
+  int? qualityScoreFor(String paragraphId) => _qualityScores[paragraphId];
+
   /// When true, bilingual view hides paragraphs without a flag.
   bool _flaggedOnly = false;
   bool get flaggedOnly => _flaggedOnly;
@@ -891,6 +900,7 @@ class AppState extends ChangeNotifier {
       return TranslationResult(paragraphId: id, translation: sentence);
     }
     var context = memoryContext;
+    var consecutiveFailures = 0;
     try {
       for (var attempt = 1; ; attempt++) {
         try {
@@ -908,6 +918,7 @@ class AppState extends ChangeNotifier {
               'The AI did not return a translation. Tap the paragraph to retry.',
             );
           }
+          consecutiveFailures = 0; // reset on success
           return result;
         } catch (e) {
           if (stopped()) return null;
@@ -917,9 +928,14 @@ class AppState extends ChangeNotifier {
             context = null;
             continue;
           }
+          consecutiveFailures++;
+          // Circuit breaker: after 2 consecutive non-context failures,
+          // stop retrying — the API is likely down or the model is broken.
+          if (consecutiveFailures >= 2 && attempt > 1) rethrow;
           if (attempt >= 3) rethrow;
           onRetry?.call(attempt);
-          await Future<void>.delayed(Duration(seconds: attempt));
+          final delay = (1 << (attempt - 1)).clamp(1, 4);
+          await Future<void>.delayed(Duration(seconds: delay));
           if (stopped()) return null;
         }
       }
@@ -976,13 +992,16 @@ class AppState extends ChangeNotifier {
       source: partial.masked.map((m) => m.text).join(' '),
       output: _joinSentences(partial.replies.map((r) => r.translation.trim())),
       targetLang: _targetIsoCode(),
+      semanticCheck: true,
     );
     if (issues.isEmpty) {
       _flaggedParagraphs.remove(paragraphId);
       _paragraphIssues.remove(paragraphId);
+      _qualityScores.remove(paragraphId);
     } else {
       _flaggedParagraphs.add(paragraphId);
       _paragraphIssues[paragraphId] = issues;
+      _qualityScores[paragraphId] = qualityScore(issues);
     }
     _chapterTranslations[paragraphId] = _assemble(paragraphId, partial);
     _runTermConsistency();
@@ -1246,9 +1265,26 @@ class AppState extends ChangeNotifier {
     await _cacheChapterFor(book, book.chapters[_currentChapterIndex].id);
   }
 
+  /// Max paragraphs kept in the in-memory chapter cache. Older entries are
+  /// evicted (LRU) when exceeded, keeping memory bounded for large books.
+  static const int kMaxCacheSize = 500;
+
   Future<void> _cacheChapterFor(ParsedBook book, String chapterId) async {
     final b = _currentBook;
     if (b == null || !_saveTranslations) return;
+    // Evict oldest entries when cache grows unbounded.
+    if (_chapterTranslations.length > kMaxCacheSize) {
+      final loading = _loadingParagraphs;
+      final toEvict = _chapterTranslations.keys
+          .where((k) => !loading.contains(k))
+          .take(_chapterTranslations.length - kMaxCacheSize)
+          .toList();
+      for (final k in toEvict) {
+        _chapterTranslations.remove(k);
+        _paragraphIssues.remove(k);
+        _flaggedParagraphs.remove(k);
+      }
+    }
     await repo.saveCachedTranslations(
       b.id,
       chapterId,
@@ -1288,6 +1324,8 @@ class AppState extends ChangeNotifier {
     // Persisting the fresh set also corrects the stale flags on disk.
     _flaggedParagraphs = {};
     _paragraphIssues.clear();
+    _manualRetries.clear();
+    _qualityScores.clear();
     _runTermConsistency();
     unawaited(_persistFlags());
     notifyListeners();
@@ -1386,6 +1424,9 @@ class AppState extends ChangeNotifier {
     if (old == null || text.trim().isEmpty) return false;
     final oldIssues = List<Issue>.of(issuesFor(paragraphId));
     if (oldIssues.isEmpty && !allowUnflagged) return false;
+    // Cap manual retries so a persistently-broken paragraph can't loop forever.
+    if ((_manualRetries[paragraphId] ?? 0) >= kMaxManualRetries) return false;
+    _manualRetries[paragraphId] = (_manualRetries[paragraphId] ?? 0) + 1;
     final chapterMap = _chapterTranslations;
     final book = _parsedBook;
     final chapter = book != null && _currentChapterIndex < book.chapters.length
@@ -1431,6 +1472,7 @@ class AppState extends ChangeNotifier {
                 !newIssues.any(oldIssues.contains);
       if (adopted) {
         _autoRetries.remove(paragraphId);
+        _manualRetries.remove(paragraphId);
         await _cacheChapter();
       } else {
         // The worse attempt must not linger: restore what was stored.

@@ -38,6 +38,12 @@ class SettingsRepository {
 
   static const String _cachePrefix = 'poploli.cache.';
 
+  /// Global quality check toggles: JSON array of enabled check names.
+  static const _kQualityChecks = 'poploli.qualityChecks';
+
+  /// Global glossary (translation memory) shared across all books.
+  static const _kGlobalGlossary = 'poploli.globalGlossary';
+
   SharedPreferences? _prefs;
 
   Future<SharedPreferences> _ensure() async =>
@@ -272,6 +278,73 @@ class SettingsRepository {
 
   Future<void> saveBilingualMode(String value) async =>
       (await _ensure()).setString(_kBilingualMode, value);
+
+  // -------------------------------------------------------- quality checks ---
+
+  /// Default enabled quality checks.
+  static const List<String> kDefaultQualityChecks = [
+    'untranslated',
+    'repetition',
+    'glossaryMismatch',
+    'numberMismatch',
+    'paragraphSplit',
+    'tooShort',
+    'sentenceCountMismatch',
+    'foreignScript',
+    'semanticDrift',
+  ];
+
+  /// Load enabled quality check names. Defaults to all checks enabled.
+  Future<List<String>> loadQualityChecks() async {
+    final prefs = await _ensure();
+    final raw = prefs.getString(_kQualityChecks);
+    if (raw == null || raw.isEmpty) return kDefaultQualityChecks;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.whereType<String>().toList();
+      }
+      return kDefaultQualityChecks;
+    } catch (_) {
+      return kDefaultQualityChecks;
+    }
+  }
+
+  /// Save enabled quality check names.
+  Future<void> saveQualityChecks(List<String> checks) async {
+    final prefs = await _ensure();
+    final key = _kQualityChecks;
+    if (checks.isEmpty) {
+      await prefs.remove(key);
+    } else {
+      await prefs.setString(key, jsonEncode(checks));
+    }
+  }
+
+  // --------------------------------------------------------- translation memory ---
+
+  /// Global glossary (translation memory) shared across all books.
+  Future<Glossary> loadGlobalGlossary() async {
+    final prefs = await _ensure();
+    final raw = prefs.getString(_kGlobalGlossary);
+    if (raw == null || raw.isEmpty) return Glossary.empty;
+    try {
+      return Glossary.fromJson(jsonDecode(raw) as List<dynamic>);
+    } catch (_) {
+      return Glossary.empty;
+    }
+  }
+
+  /// Save global glossary (translation memory).
+  Future<void> saveGlobalGlossary(Glossary glossary) async {
+    final prefs = await _ensure();
+    final key = _kGlobalGlossary;
+    if (glossary.isEmpty) {
+      await prefs.remove(key);
+    } else {
+      await prefs.setString(key, jsonEncode(glossary.toJson()));
+    }
+  }
 
   // --------------------------------------------------------------- cache ---
 

@@ -33,18 +33,23 @@ void main() {
       ..writeAsStringSync(paragraph);
 
     final replies = <Completer<http.Response>>[];
+    final postReplies = <Completer<http.Response>>[];
     final state = AppState(
       repo: SettingsRepository(),
       llm: LlmClient(
-        httpClient: MockClient((_) {
+        httpClient: MockClient((request) {
+          try {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (!body.containsKey('stream') || body['stream'] != true) {
+              postReplies.add(Completer());
+              return postReplies.last.future;
+            }
+          } catch (_) {}
           replies.add(Completer());
           return replies.last.future;
         }),
       ),
     );
-    // The client now POSTs stream: true and serves the streamed SSE deltas
-    // verbatim as the single-sentence translation, so the mock answers with
-    // an SSE delta carrying the plain text (no batch-JSON wrapper).
     Future<void> answer(String text) async {
       replies.last.complete(
         http.Response(
@@ -86,7 +91,6 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    /// The page's text from top to bottom; "Translating…" included.
     List<String> lines() {
       final found = <(double, String)>[
         for (final e in find.byType(SelectableText).evaluate())
@@ -122,9 +126,7 @@ void main() {
     await answer('Deux.');
     await answer('Trois.');
     await answer('Quatre.');
-    // After the page translation the reader indexes the page's words in the
-    // background, which fires its own request. Answer it so the stream
-    // completes and no timeout timer is left pending.
+    // Answer any leftover streaming reply.
     if (!replies.last.isCompleted) {
       replies.last.complete(
         http.Response(
@@ -136,7 +138,26 @@ void main() {
         ),
       );
     }
-    await tester.pumpAndSettle();
+    // indexWords() fires a non-streaming POST after translation. Keep
+    // pumping and answering until no new POST requests appear.
+    for (int round = 0; round < 10; round++) {
+      await tester.pumpAndSettle();
+      if (postReplies.isEmpty) break;
+      while (postReplies.isNotEmpty) {
+        final reply = postReplies.removeAt(0);
+        reply.complete(
+          http.Response(
+            jsonEncode({
+              'choices': [
+                {'message': {'content': ''}},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          ),
+        );
+      }
+    }
     expect(lines(), [
       'The door was open.',
       'Un.',

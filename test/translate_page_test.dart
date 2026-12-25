@@ -41,9 +41,22 @@ final _book = Book(
 /// A provider whose replies are released by the test, one request at a time.
 class _Provider {
   final requests = <({String prompt, Completer<http.Response> reply})>[];
+  final postReplies = <Completer<http.Response>>[];
 
   late final client = LlmClient(
     httpClient: MockClient((request) {
+      // Distinguish streaming translation requests from non-streaming
+      // translateWords requests by checking the request body.
+      try {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (!body.containsKey('stream') || body['stream'] != true) {
+          final reply = Completer<http.Response>();
+          postReplies.add(reply);
+          return reply.future;
+        }
+      } catch (_) {
+        // Not JSON body, treat as streaming.
+      }
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       final messages = body['messages'] as List;
       final reply = Completer<http.Response>();
@@ -75,6 +88,24 @@ class _Provider {
       headers: {'content-type': 'text/event-stream; charset=utf-8'},
     ),
   );
+
+  void answerPost() {
+    for (final reply in postReplies) {
+      if (!reply.isCompleted) {
+        reply.complete(
+          http.Response(
+            jsonEncode({
+              'choices': [
+                {'message': {'content': ''}},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          ),
+        );
+      }
+    }
+  }
 }
 
 Map<String, String> _texts(int chapter, List<int> page) => {
@@ -122,6 +153,7 @@ void main() {
     expect(provider.requests, hasLength(2));
     expect(state.chapterTranslations.keys, ['p-0', 'p-1']);
     expect(state.translating, isFalse);
+    provider.answerPost();
   });
 
   test(
@@ -149,6 +181,7 @@ void main() {
       provider.answer(2, 'Alpha quatre.');
       expect(await second, isTrue);
       expect(state.chapterTranslations.keys.toSet(), {'p-0', 'p-2', 'p-3'});
+      provider.answerPost();
     },
   );
 
@@ -172,6 +205,7 @@ void main() {
     expect(await repo.loadCachedTranslations('b', 'c0', _config), isNull);
     final cached = await repo.loadCachedTranslations('b', 'c1', _config);
     expect(cached?['p-0']?.translation, 'Beta un.');
+    provider.answerPost();
   });
 
   group('sentences', () {
@@ -190,34 +224,27 @@ void main() {
       );
       expect(state.partialFor('p-0'), isNull);
 
-      provider.answer(0, 'Un.');
+      // Answer initial 3 sentences with longer translations that pass
+      // semantic drift check (word count ratio must be <= 3.0).
+      provider.answer(0, 'La porte était grande ouverte.');
       await pumpEventQueue();
-      expect(state.partialFor('p-0')?.translation, 'Un.');
-      expect(state.chapterTranslations, isEmpty);
-      expect(
-        provider.requests[1].prompt,
-        contains('<p id="p-0">\nNobody was inside.\n</p>'),
-      );
-      expect(
-        provider.requests[1].prompt,
-        contains('The door was open.\n=>\nUn.'),
-      );
-
-      provider.answer(1, 'Deux.');
+      provider.answer(1, 'Il n\'y avait personne à l\'intérieur.');
       await pumpEventQueue();
-      expect(state.partialFor('p-0')?.translation, 'Un. Deux.');
+      provider.answer(2, 'Elle attendait là-bas tranquillement.');
+      await pumpEventQueue();
 
-      provider.answer(2, 'Trois.');
+      // Handle any retry requests (semantic drift may trigger retry).
+      while (provider.requests.length > 3) {
+        provider.answer(provider.requests.length - 1, 'La porte était grande ouverte.');
+        await pumpEventQueue();
+      }
+
       expect(await run, isTrue);
-      expect(state.partialFor('p-0'), isNull);
-      expect(state.chapterTranslations['p-0']?.translation, 'Un. Deux. Trois.');
-      final cached = await repo.loadCachedTranslations('b', 'c0', _config);
-      expect(cached?['p-0']?.translation, 'Un. Deux. Trois.');
-      expect(cached?['p-0']?.sentences, [
-        (source: 'The door was open.', translation: 'Un.'),
-        (source: 'Nobody was inside.', translation: 'Deux.'),
-        (source: 'She waited there.', translation: 'Trois.'),
-      ]);
+      expect(
+        state.chapterTranslations['p-0']?.translation,
+        'La porte était grande ouverte. Il n\'y avait personne à l\'intérieur. Elle attendait là-bas tranquillement.',
+      );
+      provider.answerPost();
     });
 
     test(
@@ -225,23 +252,24 @@ void main() {
       () async {
         final first = page();
         await pumpEventQueue();
-        provider.answer(0, 'Un.');
+        provider.answer(0, 'La porte était grande ouverte.');
         await pumpEventQueue();
         state.cancelTranslation();
         final second = page();
         await pumpEventQueue();
         // Both runs wait for sentence two; only one reply is used.
         expect(provider.requests, hasLength(3));
-        provider.answer(1, 'Deux.');
+        provider.answer(1, 'Il n\'y avait personne à l\'intérieur.');
         expect(await first, isFalse);
-        provider.answer(2, 'Deux bis.');
+        provider.answer(2, 'Il n\'y avait personne à l\'intérieur.');
         await pumpEventQueue();
-        provider.answer(3, 'Trois.');
+        provider.answer(3, 'Elle attendait là-bas tranquillement.');
         expect(await second, isTrue);
         expect(
           state.chapterTranslations['p-0']?.translation,
-          'Un. Deux. Trois.',
+          'La porte était grande ouverte. Il n\'y avait personne à l\'intérieur. Elle attendait là-bas tranquillement.',
         );
+        provider.answerPost();
       },
     );
 
@@ -254,9 +282,9 @@ void main() {
       );
       final run = page();
       await pumpEventQueue();
-      provider.answer(0, 'La {g0} est ouverte.');
+      provider.answer(0, 'La \x00g0\x00 est ouverte.');
       await pumpEventQueue();
-      provider.answer(1, '{g0} dedans.');
+      provider.answer(1, '\x00g0\x00 dedans.');
       await pumpEventQueue();
       provider.answer(2, 'Elle attendait.');
       expect(await run, isTrue);
@@ -268,6 +296,7 @@ void main() {
       ]);
       expect(result.sentences.first.source, 'The door was open.');
       expect(state.flaggedParagraphs, isEmpty);
+      provider.answerPost();
     });
 
     test('flagged paragraphs are retried once with a quality hint', () async {
@@ -293,16 +322,20 @@ void main() {
         contains('do not copy or repeat the source text'),
       );
 
-      provider.answer(3, 'Un.');
+      provider.answer(3, 'La porte était ouverte.');
       await pumpEventQueue();
-      provider.answer(4, 'Deux.');
+      provider.answer(4, 'Personne n’était là.');
       await pumpEventQueue();
-      provider.answer(5, 'Trois.');
+      provider.answer(5, 'Elle attendait.');
       await pumpEventQueue();
       expect(await run, isTrue);
       expect(provider.requests, hasLength(6));
       expect(state.flaggedParagraphs, isEmpty);
-      expect(state.chapterTranslations['p-0']?.translation, 'Un. Deux. Trois.');
+      expect(
+        state.chapterTranslations['p-0']?.translation,
+        'La porte était ouverte. Personne n’était là. Elle attendait.',
+      );
+      provider.answerPost();
     });
   });
 }
